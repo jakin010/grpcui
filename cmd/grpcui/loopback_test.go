@@ -35,8 +35,8 @@ var noContent = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 })
 
-func TestRequireLoopbackHostAllowHost(t *testing.T) {
-	h := requireLoopbackHost(noContent, "127.0.0.1", []string{"grpcui.local", "Proxy.Example.COM", "[fd00::1]"})
+func TestRequireKnownHostAllowHost(t *testing.T) {
+	h := requireKnownHost(noContent, "127.0.0.1", []string{"grpcui.local", "Proxy.Example.COM", "[fd00::1]"})
 	checkHosts(t, h, map[string]int{
 		"grpcui.local":          http.StatusNoContent,
 		"grpcui.local:443":      http.StatusNoContent,
@@ -54,7 +54,7 @@ func TestRequireLoopbackHostAllowHost(t *testing.T) {
 		"":                      http.StatusForbidden,
 	})
 	// the bind address itself is accepted, whatever its form
-	checkHosts(t, requireLoopbackHost(noContent, "[::1]", nil), map[string]int{"[::1]:1": http.StatusNoContent, "x.test": http.StatusForbidden})
+	checkHosts(t, requireKnownHost(noContent, "[::1]", nil), map[string]int{"[::1]:1": http.StatusNoContent, "x.test": http.StatusForbidden})
 }
 
 func TestCheckAllowedHost(t *testing.T) {
@@ -97,8 +97,8 @@ func TestChooseDatabase(t *testing.T) {
 	}
 }
 
-func TestRequireLoopbackHost(t *testing.T) {
-	h := requireLoopbackHost(noContent, "127.0.0.1", nil)
+func TestRequireKnownHost(t *testing.T) {
+	h := requireKnownHost(noContent, "127.0.0.1", nil)
 	for host, want := range map[string]int{
 		"127.0.0.1:8080":        http.StatusNoContent,
 		"localhost:8080":        http.StatusNoContent,
@@ -116,4 +116,22 @@ func TestRequireLoopbackHost(t *testing.T) {
 			t.Errorf("Host %q: got status %d, want %d", host, w.Code, want)
 		}
 	}
+}
+
+func TestRequireKnownHostOtherBind(t *testing.T) {
+	for _, bind := range []string{"0.0.0.0", "", "[::]", "192.168.1.5"} {
+		checkHosts(t, requireKnownHost(noContent, bind, []string{"grpcui"}), map[string]int{
+			"localhost:8080":        http.StatusNoContent,
+			"127.0.0.1:8080":        http.StatusNoContent,
+			"192.168.1.5:8080":      http.StatusNoContent,
+			"[fd00::2]:8080":        http.StatusNoContent,
+			"grpcui:8080":           http.StatusNoContent,
+			"evil.example.com:8080": http.StatusForbidden,
+			"192.168.1.5.evil.com":  http.StatusForbidden,
+			"localhost.evil.com":    http.StatusForbidden,
+			"":                      http.StatusForbidden,
+		})
+	}
+	// a name to bind to is one to answer to
+	checkHosts(t, requireKnownHost(noContent, "MyServer", nil), map[string]int{"myserver:80": http.StatusNoContent, "other": http.StatusForbidden})
 }

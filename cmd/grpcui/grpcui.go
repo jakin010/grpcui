@@ -17,13 +17,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
+	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/fullstorydev/grpcurl"
@@ -73,6 +75,12 @@ var (
 		Print usage instructions and exit.`))
 	printVersion = flags.Bool("version", false, prettify(`
 		Print version.`))
+	healthcheck = flags.Bool("healthcheck", false, prettify(`
+		Check whether the web UI of a running grpcui answers, and exit with
+		status 0 if it does or 1 if not. It doesn't say whether the gRPC server
+		is up. The address is taken from -bind, -port and -base-path. Without a
+		-port, those of the grpcui process that is running are used, which only
+		works on Linux and is meant for containers.`))
 	plaintext = flags.Bool("plaintext", false, prettify(`
 		Use plain-text HTTP/2 when connecting to server (no TLS).`))
 	insecure = flags.Bool("insecure", false, prettify(`
@@ -190,10 +198,14 @@ var (
 		The port on which the web UI is exposed.`))
 	bind = flags.String("bind", "127.0.0.1", prettify(`
 		The address on which the web UI is exposed. When it is a loopback
-		address (the default), the web UI is only reachable from this machine
-		and only answers requests whose Host header is localhost or a loopback
-		IP, which protects it against DNS rebinding (see -allow-host). For any
-		other address, the -db database is not used unless given explicitly.`))
+		address (the default), the web UI is only reachable from this machine.
+		For any other address, the -db database is not used unless given
+		explicitly. See -allow-host for the names the web UI answers to.`))
+	publicURL = flags.String("public-url", "", prettify(`
+		The address at which you open the web UI, if that isn't the one it
+		listens on: because of a reverse proxy, a port forward or a container's
+		published port. It is used in messages, and its host name is allowed
+		as if given with -allow-host. Example: "http://localhost:9000/".`))
 	mcpEnabled = flags.Bool("mcp", false, prettify(`
 		Serve an MCP server at /mcp (under -base-path), so that an AI assistant
 		can call methods. The web UI asks you before it does. This needs a
@@ -276,11 +288,12 @@ func init() {
 		imports) must be provided as -proto flags, and grpcui will attempt to
 		resolve all import statements from the set of file names given.`))
 	flags.Var(&allowHosts, "allow-host", prettify(`
-		A host name (without a port) that the web UI also answers to when -bind
-		is a loopback address. By default it then only accepts requests whose
-		Host header is localhost or a loopback IP, as protection against DNS
-		rebinding. Use this when the web UI is reached through a reverse proxy
-		or a port forward that sends another Host header, for example
+		A host name (without a port) that the web UI also answers to. Without
+		this flag, it only answers requests whose Host header is localhost or an
+		IP address: a loopback one if -bind is a loopback address, otherwise any.
+		This protects it against DNS rebinding, where another website gets
+		access to it through a host name of its own. Use this when you open the
+		web UI under another name, for example through a reverse proxy:
 		-allow-host grpcui.local. Names are not case-sensitive. May specify more
 		than one via multiple -allow-host flags.`))
 	flags.Var(&services, "service", prettify(`
@@ -436,6 +449,14 @@ func main() {
 		os.Exit(0)
 	}
 
+	if *healthcheck {
+		if err := checkHealth(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
 	// Do extra validation on arguments and figure out what user asked us to do.
 	if *connectTimeout < 0 {
 		fail(nil, "The -connect-timeout argument must not be negative.")
@@ -475,6 +496,14 @@ func main() {
 		if err := checkAllowedHost(h); err != nil {
 			fail(nil, "The -allow-host argument %q is not valid: %v.", h, err)
 		}
+	}
+	if *publicURL != "" {
+		u, err := parsePublicURL(*publicURL)
+		if err != nil {
+			fail(nil, "The -public-url argument is not valid: %v.", err)
+		}
+		*publicURL = u.String()
+		allowHosts = append(allowHosts, u.Hostname())
 	}
 
 	if flags.NArg() != 1 {
@@ -560,6 +589,18 @@ func main() {
 			}
 		}()
 	}
+
+	// Until there is something to clean up, just exit when asked to stop.
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	started := make(chan struct{})
+	go func() {
+		select {
+		case <-stop:
+			os.Exit(0)
+		case started <- struct{}{}:
+		}
+	}()
 
 	ctx := context.Background()
 	dialTime := 10 * time.Second
@@ -774,6 +815,7 @@ func main() {
 			dbExplicit = true
 		}
 	})
+	<-started // from here on, serve handles stop
 	dbFile, dbNotice := chooseDatabase(*bind, *dbPath, dbExplicit)
 	if dbNotice != "" {
 		fmt.Fprintln(os.Stderr, dbNotice)
@@ -790,7 +832,8 @@ func main() {
 		}
 	}
 
-	var pageURL atomic.Value
+	// the address of the web UI, if known; set before it serves requests
+	var pageURL string
 	if *mcpEnabled {
 		if store == nil {
 			fail(nil, "The -mcp argument needs a database to keep permissions in. Use -db=path.")
@@ -800,11 +843,8 @@ func main() {
 			ApprovalTimeout: floatSecondsToDuration(*mcpApprovalTimeout),
 			MaxCallTime:     floatSecondsToDuration(*maxTime),
 			SecretHeaders:   reflHeaders,
-			PageURL: func() string {
-				u, _ := pageURL.Load().(string)
-				return u
-			},
-			Version: version,
+			PageURL:         func() string { return pageURL },
+			Version:         version,
 		})
 		if err != nil {
 			fail(err, "Failed to set up the MCP server")
@@ -879,13 +919,10 @@ func main() {
 		handler = mux
 	}
 
-	if isLoopback(*bind) {
-		// Only answer requests addressed to this machine. This stops other
-		// websites from reaching the UI through DNS rebinding (a hostile
-		// domain that resolves to 127.0.0.1), which could otherwise read
-		// stored history and saved requests or invoke RPCs.
-		handler = requireLoopbackHost(handler, *bind, allowHosts)
-	}
+	// This stops other websites from reaching the UI through DNS rebinding (a
+	// hostile domain that resolves to this machine), which could otherwise read
+	// stored history and saved requests, invoke RPCs, or allow calls.
+	handler = requireKnownHost(handler, *bind, allowHosts)
 
 	listener, err := net.Listen("tcp", fmt.Sprintf("%s:%d", *bind, *port))
 	if err != nil {
@@ -896,11 +933,18 @@ func main() {
 	if !strings.HasSuffix(path, "/") {
 		path += "/"
 	}
-	url := fmt.Sprintf("http://%s:%d%s", *bind, listener.Addr().(*net.TCPAddr).Port, path)
-	fmt.Printf("gRPC Web UI available at %s\n", url)
+	uiURL := fmt.Sprintf("http://%s:%d%s", *bind, listener.Addr().(*net.TCPAddr).Port, path)
+	switch {
+	case *publicURL != "":
+		fmt.Printf("Listening on %s\n", uiURL)
+		uiURL = *publicURL
+		pageURL = uiURL
+	case isLoopback(*bind):
+		pageURL = uiURL
+	}
+	fmt.Printf("gRPC Web UI available at %s\n", uiURL)
 	if *mcpEnabled {
-		pageURL.Store(url)
-		fmt.Printf("MCP server available at %smcp\n", url)
+		fmt.Printf("MCP server available at %smcp\n", uiURL)
 		if *port == 0 {
 			fmt.Println("Use -port to keep this address the same between runs.")
 		}
@@ -908,14 +952,141 @@ func main() {
 
 	if *openBrowser {
 		go func() {
-			if err := browser.OpenURL(url); err != nil {
+			if err := browser.OpenURL(uiURL); err != nil {
 				fmt.Fprintf(os.Stderr, "Failed to open browser: %v\n", err)
 			}
 		}()
 	}
-	if err := http.Serve(listener, handler); err != nil {
+	var closeCalls func()
+	if mcpServer != nil {
+		closeCalls = mcpServer.Close
+	}
+	if err := serve(listener, handler, stop, closeCalls, stopGrace); err != nil {
 		fail(err, "Failed to serve web UI")
 	}
+	exit(0)
+}
+
+// stopGrace is how long requests get to finish, and then again to notice that
+// they were cancelled. Docker kills a container after 10 seconds.
+const stopGrace = 2 * time.Second
+
+// serve serves requests until a signal arrives on stop. It then ends the
+// assistant's calls with closeCalls (if not nil), and waits for requests to
+// finish, cancelling those that take longer than grace.
+func serve(l net.Listener, h http.Handler, stop chan os.Signal, closeCalls func(), grace time.Duration) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := &http.Server{Handler: h, BaseContext: func(net.Listener) context.Context { return ctx }}
+	failed := make(chan error, 1)
+	go func() { failed <- srv.Serve(l) }()
+	select {
+	case err := <-failed:
+		return err
+	case <-stop:
+	}
+	signal.Stop(stop) // a second one ends it at once
+	fmt.Println("Stopping.")
+
+	if closeCalls != nil {
+		closeCalls()
+	}
+	late := time.AfterFunc(grace, cancel)
+	defer late.Stop()
+	limit, done := context.WithTimeout(context.Background(), 2*grace)
+	defer done()
+	if srv.Shutdown(limit) != nil {
+		_ = srv.Close()
+	}
+	return nil
+}
+
+// parsePublicURL checks a -public-url value and adds a slash at its end.
+func parsePublicURL(s string) (*url.URL, error) {
+	u, err := url.Parse(s)
+	switch {
+	case err != nil:
+		return nil, err
+	case u.Scheme != "http" && u.Scheme != "https":
+		return nil, fmt.Errorf(`it must start with "http://" or "https://"`)
+	case u.Hostname() == "":
+		return nil, fmt.Errorf("it has no host name")
+	case u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "":
+		return nil, fmt.Errorf("it must only have a host, a port and a path")
+	}
+	if !strings.HasSuffix(u.Path, "/") {
+		u = u.JoinPath("/")
+	}
+	return u, nil
+}
+
+// checkHealth returns an error unless the web UI answers.
+func checkHealth() error {
+	if *port == 0 {
+		args, err := runningArgs("/proc", os.Getpid())
+		if err != nil {
+			return err
+		}
+		// they were valid when that process parsed them
+		_ = flags.Parse(args)
+		if *port == 0 {
+			return fmt.Errorf("the running grpcui has no fixed -port, so its address isn't known")
+		}
+	}
+	client := http.Client{
+		Timeout:       3 * time.Second,
+		Transport:     &http.Transport{}, // no proxy
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Get(healthURL(*bind, *port, *basePath))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("the web UI answered %s", resp.Status)
+	}
+	return nil
+}
+
+// healthURL returns the address of the web UI on this machine.
+func healthURL(bindAddr string, port int, basePath string) string {
+	host := strings.Trim(bindAddr, "[]")
+	if host == "" {
+		host = "127.0.0.1"
+	} else if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+		if host = "127.0.0.1"; ip.To4() == nil {
+			host = "::1"
+		}
+	}
+	u := url.URL{Scheme: "http", Host: net.JoinHostPort(host, strconv.Itoa(port)), Path: strings.TrimSuffix(basePath, "/") + "/"}
+	return u.String()
+}
+
+// runningArgs returns the arguments of the grpcui process with the lowest ID
+// other than self, from a Linux proc file system.
+func runningArgs(proc string, self int) ([]string, error) {
+	entries, _ := os.ReadDir(proc)
+	lowest := 0
+	var found []string
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid == self || lowest != 0 && pid > lowest {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(proc, e.Name(), "cmdline"))
+		if err != nil {
+			continue
+		}
+		args := strings.Split(strings.TrimSuffix(string(b), "\x00"), "\x00")
+		if filepath.Base(args[0]) == "grpcui" {
+			lowest, found = pid, args[1:]
+		}
+	}
+	if lowest == 0 {
+		return nil, fmt.Errorf("found no running grpcui; give its -port")
+	}
+	return found, nil
 }
 
 // checkMCPFlags checks the flags for the MCP server and returns the token, or
@@ -1511,19 +1682,24 @@ func checkAllowedHost(host string) error {
 }
 
 // normalizeHost returns a host name in the form compared by
-// requireLoopbackHost: lower case, with no brackets or trailing dot.
+// requireKnownHost: lower case, with no brackets or trailing dot.
 func normalizeHost(host string) string {
 	return strings.TrimSuffix(strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]")), ".")
 }
 
-// requireLoopbackHost wraps h so that it rejects requests whose Host header
-// isn't localhost, a loopback IP, the bind address or one of allowedHosts
-// (host names without a port, compared without regard to case).
-func requireLoopbackHost(h http.Handler, bindAddr string, allowedHosts []string) http.Handler {
-	allowed := map[string]bool{"localhost": true, normalizeHost(bindAddr): true}
-	for _, a := range allowedHosts {
-		allowed[normalizeHost(a)] = true
+// requireKnownHost wraps h so that it rejects requests whose Host header isn't
+// localhost, the bind address, one of allowedHosts (host names without a port,
+// compared without regard to case) or an IP address. If the bind address is a
+// loopback one, so must the IP address be. Otherwise any will do, as only a
+// name can be made to resolve to this machine by someone else.
+func requireKnownHost(h http.Handler, bindAddr string, allowedHosts []string) http.Handler {
+	allowed := map[string]bool{"localhost": true}
+	for _, a := range append([]string{bindAddr}, allowedHosts...) {
+		if a = normalizeHost(a); a != "" {
+			allowed[a] = true
+		}
 	}
+	anyIP := !isLoopback(bindAddr)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := r.Host
 		if hostOnly, _, err := net.SplitHostPort(host); err == nil {
@@ -1531,11 +1707,11 @@ func requireLoopbackHost(h http.Handler, bindAddr string, allowedHosts []string)
 		}
 		host = normalizeHost(host)
 		ip := net.ParseIP(host)
-		if allowed[host] || (ip != nil && ip.IsLoopback()) {
+		if allowed[host] || (ip != nil && (anyIP || ip.IsLoopback())) {
 			h.ServeHTTP(w, r)
 			return
 		}
-		http.Error(w, "grpcui only answers requests addressed to localhost", http.StatusForbidden)
+		http.Error(w, fmt.Sprintf("grpcui doesn't answer to the host name %q. If it is yours, start grpcui with -allow-host and this name.", host), http.StatusForbidden)
 	})
 }
 

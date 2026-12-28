@@ -4767,7 +4767,7 @@ window.initGRPCForm = function(cfg) {
     }
 
     // The form row path of a field path from a server, such as
-    // "post_to.house_number" → "/delivery/postTo/houseNumber"
+    // "post_to.postcode" → "/delivery/postTo/postcode"
     // or "items[2].name" → "/items[2]/name": the request schema turns proto
     // names into the form's (JSON) names, and a field in a oneof (including
     // the hidden oneof of an optional field) sits under the oneof's row.
