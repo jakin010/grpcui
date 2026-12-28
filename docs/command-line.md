@@ -16,6 +16,7 @@ Repeatable flags are given once per value, for example `-H 'a: 1' -H 'b: 2'`.
 |---|---|---|
 | `-help` | | Print usage and exit. |
 | `-version` | | Print the version and exit. |
+| `-healthcheck` | | Check whether the web UI of a running grpcui answers, and exit with 0 if so or 1 if not. Not whether the gRPC server is up. Uses `-bind`, `-port` and `-base-path`; without `-port`, those of the running grpcui process (only on Linux, for containers). |
 | `-v`, `-vv`, `-vvv` | off | Verbose output. `-v`: gRPC warnings and errors, and a line per HTTP request. `-vv`: also gRPC info logs and request/response dumps without bodies. `-vvv`: everything, with bodies. |
 | `-debug-client` | unset | Make the web page log what it does to the browser console. When not given, the environment variable `GRPC_WEBFORM_DEBUG` (any non-empty value) does the same. |
 
@@ -94,7 +95,8 @@ Pass `-require-server` to exit instead when the server can't be reached at start
 |---|---|---|
 | `-port n` | 0 | Port of the web UI. 0 picks a free port each run. Use a fixed port if you rely on browser storage, which is per port. |
 | `-bind addr` | 127.0.0.1 | Address the web UI listens on. A non-loopback address (such as `0.0.0.0`) makes it reachable from other machines and turns off the default database. |
-| `-allow-host name` (repeatable) | | With a loopback `-bind`, grpcui only answers requests addressed to `localhost`, a loopback IP or the bind address, to block DNS rebinding. Allow another host name here, such as the name of a reverse proxy or port forward (`-allow-host grpcui.local`). A name only: no port, spaces or slashes. |
+| `-allow-host name` (repeatable) | | Another host name to answer to, such as that of a reverse proxy (`-allow-host grpcui.local`). See [Host names](#host-names). A name only: no port, spaces or slashes. |
+| `-public-url url` | | The address at which you open the web UI, if that isn't the one it listens on: because of a reverse proxy, a port forward or a container's published port. It is used in messages, and its host name is allowed as if given with `-allow-host`. For example `http://localhost:9000/`. |
 | `-base-path path` | / | Serve the UI under this path, such as `/debug/grpcui`. Must start with `/`. |
 | `-open-browser` | true when stdin is a terminal | Open the UI in a browser at start. Pass `-open-browser=false` to stop it. |
 | `-examples file` | | A JSON file of example requests, listed under Saved › Examples. See [format](history-saved-drafts.md#examples--examples). |
@@ -110,6 +112,27 @@ request. Their base names must be unique.
 At start grpcui prints `gRPC Web UI available at http://<bind>:<port><base path>/` (with a
 trailing slash added if the base path has none; `<port>` is the port actually chosen when
 `-port` is 0).
+
+### Host names
+
+A website could make its own host name point to your machine (DNS rebinding) and so get at the
+web UI through your browser. That is why grpcui answers requests, also those to `/mcp`, only
+when they are addressed to
+
+- `localhost`;
+- a loopback IP address or, when `-bind` isn't a loopback address, any IP address;
+- the `-bind` address, the host of `-public-url`, or a name given with `-allow-host`.
+
+Anything else gets 403 *grpcui doesn't answer to the host name …*. If you open the UI as
+`http://myserver:8080`, or reach it as `http://grpcui:8080` from another container, start it
+with `-allow-host myserver` or `-allow-host grpcui`.
+
+### Stopping
+
+On Ctrl+C or SIGTERM (which `docker stop` sends), grpcui stops listening, ends the
+assistant's calls, including those waiting for your OK, and gives other requests 2 seconds
+before it cancels them. Then it closes the database and exits with status 0. A second signal
+ends it at once.
 
 ## AI assistants
 
@@ -159,35 +182,109 @@ browser's local storage, per grpcui address (including the port).
 
 ## Docker
 
-`docker build -t grpcui .` builds an image (`make docker` does too, and tags it with the
-version). Its entry point is
+Each release has an image for amd64 and arm64, `ghcr.io/jakin010/grpcui:<version>`. To pin
+exactly one build, use its digest: `ghcr.io/jakin010/grpcui@sha256:…`. Or build it yourself:
+
+```shell
+docker build -t grpcui .
+docker build -t grpcui --build-arg VERSION=v1.2.3 https://github.com/jakin010/grpcui.git#v1.2.3
+```
+
+`VERSION` is what `-version` prints; without it, that is "dev build". `make docker` fills it in.
+
+The image's entry point is
 
 ```
 /bin/grpcui -bind=0.0.0.0 -port=8080 -open-browser=false
 ```
 
-so it serves on port 8080 and, because the bind is not loopback, has **no database** unless
-you add `-db` (and a volume for it). For example:
+and what you put after the image name is added to it, so every flag works. For example:
 
 ```shell
 docker run --rm -p 127.0.0.1:8080:8080 grpcui -plaintext host.docker.internal:9019
 ```
 
-Then open `http://localhost:8080`. `127.0.0.1:` keeps the UI off your network: without it,
-anyone who can reach your machine can use it.
+Then open `http://localhost:8080`.
 
-`host.docker.internal` is your own machine in Docker Desktop. On Linux, add
-`--add-host=host.docker.internal:host-gateway`, and make the gRPC server listen on an address
-that containers can reach, not only on `127.0.0.1`.
+- `127.0.0.1:` keeps the UI off your network. Without it, anyone who can reach your machine
+  can use it.
+- `host.docker.internal` is your own machine in Docker Desktop. On Linux, add
+  `--add-host=host.docker.internal:host-gateway`, and make the gRPC server listen on an
+  address that containers can reach, not only on `127.0.0.1`.
+- Files for flags such as `-proto`, `-protoset`, `-cacert` and `-examples` must be mounted
+  with `-v`, and the flag needs their path in the container.
+- If you publish another port, such as `-p 127.0.0.1:9000:8080`, add
+  `-public-url http://localhost:9000` to get the right address in messages.
+- The image has a health check, which uses [`-healthcheck`](#general). It also works with
+  another `-port` or `-base-path`. A container is healthy when the web UI answers, also while
+  the gRPC server is down.
 
-To keep history, variables, flows and passkeys, put a database in a named volume at `/data`:
+### A database
+
+The bind isn't loopback, so there is **no database** unless you add `-db`. To keep history,
+variables, flows and passkeys, put it in a named volume at `/data`:
 
 ```shell
 docker run --rm -p 127.0.0.1:8080:8080 -v grpcui-data:/data grpcui -db /data/grpcui.db -plaintext host.docker.internal:9019
 ```
 
-The image runs as user 65532, not as root. A folder of your own mounted at `/data` must be
-writable for that user.
+### With an AI assistant
+
+[`-mcp`](mcp.md) needs a database, and in a container also a token. Make one:
+
+```shell
+openssl rand -hex 32 > token.txt && chmod 600 token.txt
+```
+
+A `compose.yaml` next to it:
+
+```yaml
+services:
+  grpcui:
+    image: ghcr.io/jakin010/grpcui:latest
+    user: "${GRPCUI_USER:-65532:65532}" # must be able to read token.txt
+    command:
+      - -mcp
+      - -mcp-token-file=/run/token
+      - -db=/data/grpcui.db
+      - -public-url=http://localhost:8080
+      - -plaintext
+      - host.docker.internal:9019
+    ports:
+      - "127.0.0.1:8080:8080" # only this machine
+    volumes:
+      - grpcui-data:/data
+      - ./token.txt:/run/token:ro
+    extra_hosts:
+      - host.docker.internal:host-gateway # for Linux
+volumes:
+  grpcui-data:
+```
+
+Start it and connect the assistant:
+
+```shell
+GRPCUI_USER="$(id -u):$(id -g)" docker compose up --wait
+claude mcp add --transport http grpcui http://127.0.0.1:8080/mcp --header "Authorization: Bearer $(cat token.txt)"
+```
+
+Keep `http://localhost:8080` open: that is where calls ask for your OK. The token only
+protects `/mcp`, not the page, so don't publish the port to your network.
+
+### The user it runs as
+
+The image runs as user 65532, not as root. That user must be able to read the token file and
+write to `/data`.
+
+- On Linux, a token file with mode 600 that you own can't be read by user 65532, and grpcui
+  then doesn't start. Run it as yourself, with `--user "$(id -u):$(id -g)"` or `user:` as
+  above. Docker Desktop doesn't have this problem.
+- A named volume works with any user, but keep to one: the database file belongs to the user
+  that made it.
+- Your own folder mounted at `/data` must be writable for the user.
+
+The token is read once, when grpcui starts. After changing it, restart the container and give
+the assistant the new token.
 
 ## Running from source
 

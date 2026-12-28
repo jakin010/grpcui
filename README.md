@@ -44,7 +44,7 @@ This repo also provides three library packages:
 2. `github.com/fullstorydev/grpcui/standalone`: a single HTTP handler that provides the
    gRPC web UI the `grpcui` command serves, including the enclosing page, CSRF protection
    and examples, plus optional schema reloading (`WithSchemaReloader`) and storage
-   (`WithStorage`). The command's loopback Host-header check (DNS-rebinding protection),
+   (`WithStorage`). The command's Host-header check (DNS-rebinding protection),
    `-max-time` and `-base-path` are added in `cmd/grpcui` and are not part of the handler.
    The web form itself is plain JavaScript and CSS with no third-party dependencies.
 3. `github.com/fullstorydev/grpcui/storage`: the SQLite store and its JSON API, which keep
@@ -135,7 +135,8 @@ missing.
 
 ### Docker
 
-`docker build -t grpcui .` builds an image that serves the UI on port 8080 (`-bind=0.0.0.0 -port=8080
+Releases come with an image, `ghcr.io/jakin010/grpcui`, and `docker build -t grpcui .` builds
+one. It serves the UI on port 8080 (`-bind=0.0.0.0 -port=8080
 -open-browser=false`). Because it isn't bound to a loopback address, it uses no database
 unless you pass `-db`. See [Docker](docs/command-line.md#docker).
 
@@ -158,7 +159,7 @@ descriptor sources). Others control `grpcui` itself, for example:
 - `-db`: the SQLite database, or `-db=""` for none.
 - `-examples`: a file of example requests.
 - `-mcp`: lets an AI assistant call methods, with your OK (see [AI assistants](docs/mcp.md)).
-- `-base-path`, `-allow-host`, `-open-browser`, `-extra-js`, `-extra-css`, `-also-serve`,
+- `-base-path`, `-allow-host`, `-public-url`, `-open-browser`, `-extra-js`, `-extra-css`, `-also-serve`,
   `-default-header`, `-service`, `-method`, `-debug-client`.
 
 The [command-line reference](docs/command-line.md) describes every flag.
@@ -273,10 +274,10 @@ such as the theme are always kept in the browser. If `-bind` makes the UI reacha
 machines, grpcui uses no database unless you pass `-db` explicitly, since anyone who can
 reach the UI could read it.
 
-When bound to a loopback address, the web UI only answers requests addressed to localhost or
-a loopback IP, which keeps other websites from reaching it through DNS rebinding. If you
-reach it through a reverse proxy or a port forward under another host name, allow that name
-with `-allow-host`, for example `-allow-host grpcui.local`.
+The web UI only answers requests addressed to `localhost` or an IP address (only a loopback one
+when bound to a loopback address), which keeps other websites from reaching it through DNS
+rebinding. If you open it under another host name, allow that name with `-allow-host`, for
+example `-allow-host grpcui.local`. See [Host names](docs/command-line.md#host-names).
 
 ### Import and Export
 Saved requests, passkey flows, RPC flows and variables can be exported to a JSON file and

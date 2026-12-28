@@ -21,6 +21,9 @@ its `/api` have no login, so any program running as you can read the stored secr
 your browser, treat the approval as protection against mistakes, not against a program that
 sets out to get around it. On a non-loopback `-bind`, the token protects only `/mcp`.
 
+Other websites can't get at grpcui through your browser: it checks where requests come from,
+and [which host name](command-line.md#host-names) they are addressed to.
+
 ## Answering a call
 
 When the assistant calls a method you haven't allowed, a card shows up in the bottom right
@@ -169,8 +172,12 @@ grpcui -mcp -mcp-token-file token.txt -port 8080 -plaintext localhost:9019
 claude mcp add --transport http grpcui http://127.0.0.1:8080/mcp --header "Authorization: Bearer $(cat token.txt)"
 ```
 
+The token is read when grpcui starts, so a new one needs a restart. See
+[Docker](command-line.md#with-an-ai-assistant) for running it in a container.
+
 Use a token too when a reverse proxy on the same machine makes grpcui reachable from
-elsewhere: its requests look like local ones.
+elsewhere: its requests look like local ones. Set `-public-url` to the address you open, so
+that the assistant can tell you where to go.
 
 `-preserve-header` doesn't apply to the assistant's calls, since they don't come from your
 browser. `-H` and `-rpc-header` do.
