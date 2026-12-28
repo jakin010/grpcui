@@ -1,7 +1,7 @@
 name: Release
 
-# Two ways to cut a release; both build the same binaries and attach them to
-# a GitHub release:
+# Two ways to cut a release; both build the same binaries, attach them to a
+# GitHub release, and publish a Docker image:
 #
 # 1. Push a version tag. The release is built from the tagged commit:
 #      git tag -a v1.2.3 -m "Release v1.2.3"
@@ -142,9 +142,45 @@ jobs:
             dist/CHANGELOG.md
           if-no-files-found: error
 
+  image:
+    name: Build and publish the Docker image
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push the image
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    env:
+      IMAGE: ghcr.io/jakin010/grpcui
+      VERSION: ${{ needs.release.outputs.version }}
+      # The Dockerfile cross-compiles, so this needs no emulators.
+      PLATFORMS: linux/amd64,linux/arm64
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up a builder for several platforms
+        run: docker buildx create --use
+
+      - name: Build only
+        if: ${{ needs.release.outputs.dry_run == 'true' }}
+        run: docker buildx build --platform "$PLATFORMS" --build-arg VERSION="$VERSION" .
+
+      - name: Build and push
+        id: push
+        if: ${{ needs.release.outputs.dry_run != 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          docker buildx build --platform "$PLATFORMS" --build-arg VERSION="$VERSION" \
+            --tag "$IMAGE:$VERSION" --tag "$IMAGE:latest" --push --metadata-file metadata.json .
+          echo "digest=$(jq -r '."containerimage.digest"' metadata.json)" >> "$GITHUB_OUTPUT"
+
   summary:
     name: Summarize
-    needs: release
+    needs: [release, image]
     runs-on: ubuntu-latest
     steps:
       - name: Dry run summary
@@ -163,12 +199,14 @@ jobs:
         if: ${{ needs.release.outputs.dry_run != 'true' }}
         env:
           VERSION: ${{ needs.release.outputs.version }}
+          DIGEST: ${{ needs.image.outputs.digest }}
           RELEASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ needs.release.outputs.version }}
         run: |
           {
             echo "## Released $VERSION"
             echo
             echo "* [GitHub release]($RELEASE_URL), with the binaries for every platform attached"
+            echo "* Docker image \`ghcr.io/jakin010/grpcui:$VERSION\`, digest \`$DIGEST\`"
             echo
             echo "Release notes were generated from the merged PRs. Nothing else to do."
           } >> "$GITHUB_STEP_SUMMARY"

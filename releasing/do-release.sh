@@ -40,20 +40,8 @@ $PREFIX git checkout go.mod go.sum
 # if there are no valid current credentials. Use a GitHub personal access
 # token with the write:packages scope as the password.
 $PREFIX docker login ghcr.io
-echo "$VERSION" > VERSION
 
-# Docker Buildx support is included in Docker 19.03
-# Below step installs emulators for different architectures on the host
-# This enables running and building containers for below architectures mentioned using --platforms
-$PREFIX docker run --privileged --rm tonistiigi/binfmt:qemu-v6.1.0 --install all
-# Create a new builder instance
-export DOCKER_CLI_EXPERIMENTAL=enabled
+# The Dockerfile cross-compiles, so this needs no emulators.
 $PREFIX docker buildx create --use --name multiarch-builder --node multiarch-builder0
 # push to GHCR, both the given version as a tag and for "latest" tag
-$PREFIX docker buildx build --platform linux/amd64,linux/arm64 --tag ghcr.io/fullstorydev/grpcui:${VERSION} --tag ghcr.io/fullstorydev/grpcui:latest --push --progress plain --no-cache .
-rm VERSION
-
-# Homebrew release
-#
-# Nothing to do. Homebrew's tooling polls for new releases and opens the
-# homebrew-core bump PR on its own. See releasing/README.md.
+$PREFIX docker buildx build --platform linux/amd64,linux/arm64 --build-arg VERSION="$VERSION" --tag ghcr.io/jakin010/grpcui:"$VERSION" --tag ghcr.io/jakin010/grpcui:latest --push --progress plain --no-cache .

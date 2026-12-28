@@ -6,14 +6,15 @@ The release process consists of a handful of tasks:
 1. Drop a release tag in git.
 2. Build binaries for various platforms. This is done using the local `go` tool and uses `GOOS` and `GOARCH` environment variables to cross-compile for supported platforms.
 3. Creates a release in GitHub, uploads the binaries, and generates the release notes (in the form of a change log).
+4. Build a Docker image for amd64 and arm64 and push it to `ghcr.io/jakin010/grpcui`.
 
-The [Homebrew](https://brew.sh/) recipe updates itself; see [Homebrew](#homebrew) below.
+Homebrew's `grpcui` formula is for the upstream project, not for this fork, so there is nothing to do for it.
 
-All of this is automated by the **Release** GitHub Actions workflow (`.github/workflows/release.yml`). There is also a script in this same directory (`do-release.sh`) that does the same thing from a developer machine (and also builds and pushes a Docker image); see [Releasing from a laptop](#releasing-from-a-laptop) below.
+All of this is automated by the **Release** GitHub Actions workflow (`.github/workflows/release.yml`). There is also a script in this same directory (`do-release.sh`) that does the same thing from a developer machine; see [Releasing from a laptop](#releasing-from-a-laptop) below.
 
 ## Creating a new release
 
-There are two ways to start the workflow. Both run the tests, build the binaries and publish the GitHub release in the same way.
+There are two ways to start the workflow. Both run the tests, build the binaries, publish the GitHub release and push the Docker image in the same way.
 
 ### By pushing a tag
 
@@ -28,9 +29,9 @@ Pushing the tag starts the workflow. It releases exactly the tagged commit. It s
 
 ### By running the workflow
 
-Go to the [Release workflow](https://github.com/fullstorydev/grpcui/actions/workflows/release.yml), click **Run workflow**, and provide:
+Go to the [Release workflow](https://github.com/jakin010/grpcui/actions/workflows/release.yml), click **Run workflow**, and provide:
 
-* **Branch**: the branch or commit to release from (usually `master`).
+* **Branch**: the branch or commit to release from (usually `main`).
 * **version**: the version number for the new release, in sem-ver format: `v<Major>.<Minor>.<Patch>`, e.g. `v2.3.4`.
 * **dry_run**: check this to build everything but publish nothing. Useful for validating a change to the release tooling. The binaries are attached to the workflow run as an artifact.
 
@@ -39,6 +40,7 @@ The workflow then:
 2. Runs the tests.
 3. Creates and pushes the release tag. (A pushed tag skips this step.)
 4. Cross-compiles binaries for all supported platforms, creates the GitHub release with generated release notes, and uploads the archives. (This is goreleaser, driven by `.goreleaser.yml`.)
+5. Builds the Docker image, pushes it as `ghcr.io/jakin010/grpcui:vM.N.P` and `:latest`, and shows its digest in the run's summary. (A dry run only builds it.)
 
 That's the whole process — there is no manual follow-up. If things go wrong and you have to re-do part of it, see the sections below.
 
@@ -53,21 +55,21 @@ Release notes are generated, never hand-written. `changelog.use: github-native` 
 
 Label a PR `ignore-for-release` to leave it out of the notes entirely.
 
-Since the notes come from the merged PRs, anything landed by pushing straight to `master` will not appear.
+Since the notes come from the merged PRs, anything landed by pushing straight to `main` will not appear.
 
 ### Required repository secrets
 
 | Secret | Used for | Required? |
 | --- | --- | --- |
-| `GITHUB_TOKEN` | Creating the tag and the GitHub release. | Provided automatically by Actions. |
+| `GITHUB_TOKEN` | Creating the tag and the GitHub release, and pushing the Docker image. | Provided automatically by Actions. |
 
-There is nothing to configure: the workflow runs on the automatic token alone.
+There is nothing to configure: the workflow runs on the automatic token alone. GitHub makes a new image private, so after the first release, set the `grpcui` package to public once, in its settings on GitHub.
 
 ## Releasing from a laptop
 
 The `do-release.sh` script in this directory performs the same steps locally. Prefer the workflow; use the script only when Actions is unavailable.
 
-You need a version number and a GitHub personal access token, which is used for creating the release in GitHub (so you need write access to the fullstorydev/grpcui repo).
+You need a version number and a GitHub personal access token with the `write:packages` scope, which is used for creating the release in GitHub and pushing the Docker image (so you need write access to the jakin010/grpcui repo).
 
 We'll use `v2.3.4` as an example version and `abcdef0123456789abcdef` as an example GitHub token:
 
@@ -99,25 +101,3 @@ The `git tag ...` step is necessary because the release target requires that the
 This will create the release in GitHub, with notes generated from the PRs merged since the previous tag.
 
 Note that the notes come from the GitHub API, which resolves the tag name remotely. If the tag only exists locally, the API falls back to the default branch to pick the range, so notes generated this way can differ from what you'd get by pushing the tag first. The workflow always pushes the tag before this step.
-
-### Homebrew
-
-**Nothing to do.** The homebrew-core formula, which is what backs `brew install grpcui`, is bumped automatically. Homebrew's own tooling polls for new releases every few hours and opens the bump PR itself, so the release process does not touch Homebrew at all.
-
-The formula opts into this by having a `livecheck` block with `strategy :github_latest` and no `no_autobump!`. The only thing that could break it is publishing a release that Homebrew's poller cannot see, so:
-
-* Don't leave a release as a **draft**, and don't mark it **pre-release**. `github_latest` reads whatever GitHub reports as the latest release, and a draft or pre-release is not it.
-* Keep tags in the `vM.N.P` shape the formula's URL expects.
-
-If a bump ever fails to show up, check the formula's history in [homebrew-core](https://github.com/Homebrew/homebrew-core/blob/master/Formula/g/grpcui.rb) first. To force one by hand:
-
-```sh
-# download the source archive from GitHub
-URL=https://github.com/fullstorydev/grpcui/archive/refs/tags/v2.3.4.tar.gz
-curl -L -o tmp.tgz $URL
-# and compute the SHA
-SHA="$(sha256sum < tmp.tgz | awk '{ print $1 }')"
-# then open the bump PR
-HOMEBREW_GITHUB_API_TOKEN=abcdef0123456789abcdef \
-    brew bump-formula-pr --url $URL --sha256 $SHA grpcui
-```

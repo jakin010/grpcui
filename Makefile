@@ -38,11 +38,11 @@ release:
 	@go install github.com/goreleaser/goreleaser/v2@$(GORELEASER_VERSION)
 	goreleaser release --clean $(GORELEASER_ARGS)
 
+DOCKER_IMAGE ?= ghcr.io/jakin010/grpcui
+
 .PHONY: docker
 docker:
-	@echo $(dev_build_version) > VERSION
-	docker build -t fullstorydev/grpcui:$(dev_build_version) .
-	@rm VERSION
+	docker build --build-arg VERSION=$(dev_build_version) -t $(DOCKER_IMAGE):$(dev_build_version) .
 
 .PHONY: generate
 generate: .tmp/protoc/bin/protoc

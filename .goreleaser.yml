@@ -39,6 +39,6 @@ archives:
 changelog:
   use: github-native
 
-# No `brews:` section on purpose. The homebrew-core formula is bumped
-# automatically by Homebrew's own tooling, which polls for new releases.
+# No `brews:` section on purpose. The homebrew-core formula is for the upstream
+# project.
 # See releasing/README.md.
