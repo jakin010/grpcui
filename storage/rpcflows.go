@@ -8,11 +8,11 @@ import (
 	"strings"
 )
 
-// rpcFlow is a saved RPC flow: steps that call RPCs (or run passkey flows)
+// RPCFlow is a saved RPC flow: steps that call RPCs (or run passkey flows)
 // one after another, passing values from responses to later steps through
 // variables. The web form defines and runs it; the store checks its
 // outline and keeps "flow" as an opaque JSON object.
-type rpcFlow struct {
+type RPCFlow struct {
 	ID        int64           `json:"id"`
 	Name      string          `json:"name"`
 	Flow      json.RawMessage `json:"flow"`
@@ -188,35 +188,38 @@ func parseRPCFlow(raw json.RawMessage) (validRPCFlow, error) {
 
 const rpcFlowColumns = `id, name, flow, created_at, updated_at`
 
-func scanRPCFlow(row interface{ Scan(...any) error }) (rpcFlow, error) {
-	var f rpcFlow
+func scanRPCFlow(row interface{ Scan(...any) error }) (RPCFlow, error) {
+	var f RPCFlow
 	var body string
 	err := row.Scan(&f.ID, &f.Name, &body, &f.CreatedAt, &f.UpdatedAt)
 	f.Flow = json.RawMessage(body)
 	return f, err
 }
 
-func (s *Store) getRPCFlow(ctx context.Context, id int64) (rpcFlow, error) {
+func (s *Store) getRPCFlow(ctx context.Context, id int64) (RPCFlow, error) {
 	return scanRPCFlow(s.db.QueryRowContext(ctx, `SELECT `+rpcFlowColumns+` FROM rpc_flows WHERE id = ?`, id))
 }
 
-func (s *Store) handleListRPCFlows(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.db.QueryContext(r.Context(), `SELECT `+rpcFlowColumns+` FROM rpc_flows ORDER BY name, id`)
+func listRPCFlows(ctx context.Context, q querier) ([]RPCFlow, error) {
+	rows, err := q.QueryContext(ctx, `SELECT `+rpcFlowColumns+` FROM rpc_flows ORDER BY name, id`)
 	if err != nil {
-		dbError(w, err)
-		return
+		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	items := []rpcFlow{}
+	items := []RPCFlow{}
 	for rows.Next() {
 		f, err := scanRPCFlow(rows)
 		if err != nil {
-			dbError(w, err)
-			return
+			return nil, err
 		}
 		items = append(items, f)
 	}
-	if err := rows.Err(); err != nil {
+	return items, rows.Err()
+}
+
+func (s *Store) handleListRPCFlows(w http.ResponseWriter, r *http.Request) {
+	items, err := listRPCFlows(r.Context(), s.db)
+	if err != nil {
 		dbError(w, err)
 		return
 	}

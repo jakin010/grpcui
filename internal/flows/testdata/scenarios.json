@@ -1,0 +1,114 @@
+{"scenarios": [
+ {"name": "values, headers and trailers", "vars": [{"name": "host", "value": "h1", "enabled": true}],
+  "scopes": {"global": [{"name": "x-global", "value": "{{host}}", "enabled": true}]},
+  "flow": {"generate": [{"var": "user", "value": "u-{{host}}"}, {"var": "mail", "value": "{{user}}@x", "saveTo": "env"}],
+   "steps": [
+    {"type": "rpc", "service": "t.S", "method": "Get", "request": {"data": {"id": "{{user}}", "note": "{{nope}} {{mail}}"},
+      "metadata": [{"name": "x-own", "value": "{{mail}}"}, {"name": "x-off", "value": "1", "enabled": false}]},
+     "extract": [{"var": "accessToken", "from": "header", "path": "X-Token", "saveTo": "env", "header": "authorization", "prefix": "Bearer "},
+      {"var": "code", "from": "trailer", "path": "x-code"}, {"var": "all", "path": ""}, {"var": "list", "path": "items"},
+      {"var": "num", "path": "score"}, {"var": "second", "path": "items[1].name"}]},
+    {"type": "rpc", "service": "t.S", "method": "Get", "request": {"data": {"id": "{{second}} {{num}} {{code}}", "note": "{{all}}", "raw": "{{list}}"}}}]},
+  "replies": {"t.S.Get": [{"message": {"text": "a<b>&", "score": 1e+06, "items": [{"name": "one", "z": 1, "a": 2.50}, {"name": "two"}]},
+    "headers": [{"name": "x-token", "value": "tok"}], "trailers": [{"name": "x-code", "value": "42"}]}, {"message": {}}]}},
+
+ {"name": "branch on an error, loop and outcome", "answers": ["1", "2"],
+  "flow": {"steps": [
+    {"id": "ask", "type": "input", "var": "code", "label": "Code for {{who}}"},
+    {"id": "check", "type": "rpc", "service": "t.S", "method": "Get", "request": {"data": {"id": "{{code}}"}},
+     "branches": [{"when": {"code": "not_found"}, "then": {"goto": "ask"}}, {"when": {"field": "denied"}, "then": {"end": "outcome", "label": "Denied", "detailPath": "denied.why"}}]}]},
+  "replies": {"t.S.Get": [{"error": {"code": 5, "name": "NotFound", "message": "no"}}, {"message": {"denied": {"why": "late"}}}]}},
+
+ {"name": "a missing value fails", "flow": {"steps": [
+    {"type": "rpc", "service": "t.S", "method": "Get", "extract": [{"var": "a", "path": "nope.deep"}, {"var": "b", "from": "header", "path": "x"}]}]}},
+
+ {"name": "a missing value of another case doesn't", "flow": {"steps": [
+    {"type": "rpc", "service": "t.S", "method": "Get", "extract": [{"var": "a", "path": "ok.id"}]},
+    {"type": "rpc", "service": "t.S", "method": "Get", "extract": [{"var": "a", "path": "denied.why"}]}]},
+  "replies": {"t.S.Get": [{"message": {"denied": {"why": "x"}}}, {"message": {"text": ""}}]}},
+
+ {"name": "keeps going", "flow": {"steps": [
+    {"type": "rpc", "service": "t.S", "method": "Get", "onError": "continue"},
+    {"type": "rpc", "service": "t.S", "method": "Nope", "onError": "continue"},
+    {"type": "rpc", "service": "t.S", "method": "Get", "branches": [{"when": {"error": true}, "then": {"end": "fail", "label": "x"}}]}]},
+  "replies": {"t.S.Get": [{"error": {"code": 13, "name": "Internal", "message": "boom"}}]}},
+
+ {"name": "fails on a field", "flow": {"steps": [
+    {"type": "rpc", "service": "t.S", "method": "Get", "branches": [{"when": {"field": "text"}, "then": {"end": "fail"}}]}]},
+  "replies": {"t.S.Get": [{"message": {"text": ""}}]}},
+
+ {"name": "an endless loop", "flow": {"steps": [
+    {"id": "a", "type": "rpc", "service": "t.S", "method": "Get", "branches": [{"when": {"field": "text"}, "then": {"goto": "a"}}]}]},
+  "replies": {"t.S.Get": [{"message": {"text": ""}}]}},
+
+ {"name": "choose from a list", "answers": [1, 0, 1], "flow": {"steps": [
+    {"type": "rpc", "service": "t.S", "method": "Get", "extract": [{"var": "copies", "path": "items"}, {"var": "whole", "path": ""}]},
+    {"type": "input", "var": "copy", "label": "Which?", "choices": {"from": "copies", "labelPath": "name", "valuePath": "n"}, "saveTo": "env",
+     "extract": [{"var": "copyName", "path": "name"}]},
+    {"type": "input", "var": "tag", "choices": {"from": "{{whole}}", "path": "tags"}, "branches": [{"when": {"field": "value"}, "then": {"goto": "obj"}}]},
+    {"type": "rpc", "service": "t.S", "method": "Nope"},
+    {"id": "obj", "type": "input", "var": "obj", "choices": {"from": "copies"}},
+    {"type": "rpc", "service": "t.S", "method": "Get", "request": {"data": {"id": "{{copy}} {{copyName}} {{tag}}", "child": "{{obj}}"}},
+     "branches": [{"when": {"field": "text"}, "then": {"end": "success"}}]},
+    {"type": "rpc", "service": "t.S", "method": "Nope"}]},
+  "replies": {"t.S.Get": [{"message": {"text": "", "items": [{"name": "one", "n": 1}, {"name": "two", "n": {"b": 1, "a": true}}], "tags": ["x", 5]}}]}},
+
+ {"name": "a list that isn't there", "flow": {"steps": [{"type": "input", "var": "x", "choices": {"from": "nope"}}]}},
+ {"name": "a list that is empty", "vars": [{"name": "l", "value": "[]", "enabled": true}],
+  "flow": {"steps": [{"type": "input", "var": "x", "choices": {"from": "l"}}]}},
+ {"name": "a list that is no list", "vars": [{"name": "l", "value": "{\"a\":1}", "enabled": true}],
+  "flow": {"steps": [{"type": "input", "var": "x", "choices": {"from": "l"}}]}},
+ {"name": "a list that is no JSON", "vars": [{"name": "l", "value": "hello", "enabled": true}],
+  "flow": {"steps": [{"type": "input", "var": "x", "choices": {"from": "l"}}]}},
+ {"name": "stopped", "flow": {"steps": [{"type": "input", "var": "x"}]}},
+ {"name": "a generated value that isn't defined", "flow": {"generate": [{"var": "a", "value": "{{b}}{{c}}"}], "steps": [{"type": "input", "var": "x"}]}},
+
+ {"name": "make a passkey", "credential": {"id": "aWQ", "response": {"clientDataJSON": "_-8", "transports": ["internal"], "publicKeyAlgorithm": -7}},
+  "passkeyFlows": [{"id": 3, "name": "add", "kind": "register", "flow": {"origin": "https://a.example:8443",
+    "begin": {"service": "t.S", "method": "Begin", "request": {"data": {"id": "{{who}}"}}}, "finish": {"service": "t.S", "method": "Finish", "request": {"data": {"note": "{{who}}"}}},
+    "map": {"challenge": {"from": "response", "path": "raw"}, "user.id": {"from": "response", "path": "text", "enc": "text"},
+     "user.name": {"from": "value", "value": "Ann"}, "excludeCredentials": {"from": "response", "path": "tags"}},
+    "result": {"raw": {"from": "credential", "key": "response.clientDataJSON"}, "id": {"from": "credential", "key": "id"},
+     "tags": {"from": "credential", "key": "response.clientDataJSON"}, "child.note": {"from": "response", "path": "text"}, "json": {"from": "credential", "key": "$json"},
+     "n": {"from": "credential", "key": "response.publicKeyAlgorithm"}}}}],
+  "vars": [{"name": "who", "value": "me", "enabled": true}],
+  "flow": {"steps": [{"type": "passkey", "passkeyFlowId": 3, "extract": [{"var": "t", "path": "text", "saveTo": "global"}]}]},
+  "replies": {"t.S.Begin": [{"message": {"raw": "AAEC/w==", "text": "u1", "tags": ["aGk=", "not base64!"]}}], "t.S.Finish": [{"message": {"text": "yes"}}]}},
+
+ {"name": "a passkey the server refuses", "credential": {"id": "aWQ", "response": {}},
+  "passkeyFlows": [{"id": 3, "name": "add", "kind": "register", "flow": {
+    "begin": {"service": "t.S", "method": "Begin"}, "finish": {"service": "t.S", "method": "Finish"},
+    "map": {"$whole": {"from": "response", "path": "text"}}, "result": {"id": {"from": "credential", "key": "id"}}}}],
+  "flow": {"steps": [{"type": "passkey", "passkeyFlow": "add", "branches": [{"when": {"code": "PERMISSION_DENIED"}, "then": {"end": "outcome"}}]}]},
+  "replies": {"t.S.Begin": [{"message": {"text": "{\"publicKey\":{\"challenge\":\"AA\",\"user\":{\"id\":\"BB\",\"name\":\"n\"},\"rp\":{\"id\":\"q\"},\"timeout\":5}}"}}],
+   "t.S.Finish": [{"error": {"code": 7, "name": "PermissionDenied", "message": "no"}}]}},
+
+ {"name": "a begin response of another case", "passkeyFlows": [{"id": 3, "name": "add", "kind": "register", "flow": {
+    "begin": {"service": "t.S", "method": "Begin"}, "finish": {"service": "t.S", "method": "Finish"},
+    "map": {"challenge": {"from": "response", "path": "ok.id"}}, "result": {"id": {"from": "credential", "key": "id"}}}}],
+  "flow": {"steps": [{"type": "passkey", "passkeyFlowId": 3, "branches": [{"when": {"field": "denied"}, "then": {"end": "outcome", "detailPath": "denied"}}]}]},
+  "replies": {"t.S.Begin": [{"message": {"denied": {"why": "x"}}}]}},
+
+ {"name": "sign in, choosing a passkey", "answers": [2], "credential": {"id": "aWQ", "response": {"signature": "_-8"}},
+  "passkeys": [{"id": 1, "kind": "virtual", "status": "confirmed", "rpId": "localhost", "credentialId": "AAEC", "createdAt": "1"},
+   {"id": 2, "kind": "virtual", "status": "confirmed", "rpId": "localhost", "credentialId": "_-8", "createdAt": "2"},
+   {"id": 4, "kind": "virtual", "status": "confirmed", "rpId": "localhost", "credentialId": "BBBB", "createdAt": "3"}],
+  "passkeyFlows": [{"id": 3, "name": "in", "kind": "login", "flow": {
+    "begin": {"service": "t.S", "method": "Begin"}, "finish": {"service": "t.S", "method": "Finish"},
+    "map": {"challenge": {"from": "response", "path": "text", "enc": "hex"}, "allowCredentials": {"from": "response", "path": "blobs"}},
+    "result": {"raw": {"from": "credential", "key": "response.signature"}}}}],
+  "flow": {"steps": [{"type": "passkey", "passkeyFlowId": 3}]},
+  "replies": {"t.S.Begin": [{"message": {"text": "00 ff", "blobs": ["AAEC", "/+8="]}}]}},
+
+ {"name": "no passkey for it", "passkeys": [], "passkeyFlows": [{"id": 3, "name": "in", "kind": "login", "flow": {
+    "begin": {"service": "t.S", "method": "Begin"}, "finish": {"service": "t.S", "method": "Finish"},
+    "map": {"challenge": {"from": "response", "path": "text"}}, "result": {"raw": {"from": "credential", "key": "id"}}}}],
+  "flow": {"steps": [{"type": "passkey", "passkeyFlowId": 3}]}, "replies": {"t.S.Begin": [{"message": {"text": "abc"}}]}},
+
+ {"name": "a passkey flow that is gone", "flow": {"steps": [{"type": "passkey", "passkeyFlowId": 9}]}}
+],
+"violations": [
+ {"value": {"invalid": {"list": [{"field": "a.b", "reason": "SHORT", "params": {"min": 3}}, {"field": "c", "code": 5, "message": "bad"}]}, "changes": [{"field": "x", "message": "y"}]}},
+ {"value": {"field_violations": [{"field": "a", "description": "d", "message": "m"}, {"nested": [{"field": "b", "reason": null}]}]}},
+ {"value": [{"@type": "x", "whatever": [{"field": "q", "description": "w"}]}], "inError": true}
+]}

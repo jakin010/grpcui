@@ -31,9 +31,9 @@ const (
 	statusConfirmed = "confirmed"
 )
 
-// passkey is a stored passkey as returned by the API. It never includes the
+// Passkey is a stored passkey as returned by the API. It never includes the
 // private key.
-type passkey struct {
+type Passkey struct {
 	ID           int64   `json:"id"`
 	Kind         string  `json:"kind"`
 	Status       string  `json:"status"`
@@ -51,8 +51,8 @@ type passkey struct {
 
 const passkeyColumns = `id, kind, status, rp_id, origin, credential_id, user_id, user_name, display_name, public_key, sign_count, created_at, last_used_at`
 
-func scanPasskey(row interface{ Scan(...any) error }) (passkey, error) {
-	var p passkey
+func scanPasskey(row interface{ Scan(...any) error }) (Passkey, error) {
+	var p Passkey
 	err := row.Scan(&p.ID, &p.Kind, &p.Status, &p.RPID, &p.Origin, &p.CredentialID, &p.UserID, &p.UserName,
 		&p.DisplayName, &p.PublicKey, &p.SignCount, &p.CreatedAt, &p.LastUsedAt)
 	return p, err
@@ -63,13 +63,13 @@ type querier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-func listPasskeys(ctx context.Context, q querier, where string, args ...any) ([]passkey, error) {
+func listPasskeys(ctx context.Context, q querier, where string, args ...any) ([]Passkey, error) {
 	rows, err := q.QueryContext(ctx, `SELECT `+passkeyColumns+` FROM passkeys `+where+` ORDER BY rp_id, user_name, id`, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	items := []passkey{}
+	items := []Passkey{}
 	for rows.Next() {
 		p, err := scanPasskey(rows)
 		if err != nil {
@@ -80,7 +80,7 @@ func listPasskeys(ctx context.Context, q querier, where string, args ...any) ([]
 	return items, rows.Err()
 }
 
-func getPasskey(ctx context.Context, q querier, id int64) (passkey, error) {
+func getPasskey(ctx context.Context, q querier, id int64) (Passkey, error) {
 	return scanPasskey(q.QueryRowContext(ctx, `SELECT `+passkeyColumns+` FROM passkeys WHERE id = ?`, id))
 }
 
@@ -93,17 +93,170 @@ func (s *Store) handleListPasskeys(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
-// optionsError reports options the authenticator can't use.
-func optionsError(w http.ResponseWriter, err error) {
-	var werr *webauthn.Error
-	if errors.As(err, &werr) {
+// errNoPasskey says why no stored passkey can answer a login.
+type errNoPasskey string
+
+func (e errNoPasskey) Error() string { return string(e) }
+
+// errAuthenticator is a failure of the authenticator itself.
+type errAuthenticator struct{ error }
+
+func (e errAuthenticator) Unwrap() error { return e.error }
+
+// PasskeyProblem reports whether err, from CreatePasskey or SignWithPasskey,
+// is about the options or the lack of a passkey, rather than a failure of the
+// database or the authenticator.
+func PasskeyProblem(err error) bool {
+	return errors.As(err, new(*webauthn.Error)) || errors.As(err, new(errNoPasskey))
+}
+
+func passkeyError(w http.ResponseWriter, err error) {
+	switch {
+	case PasskeyProblem(err):
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
-	} else {
+	case errors.As(err, new(errAuthenticator)):
 		http.Error(w, "authenticator failed: "+err.Error(), http.StatusInternalServerError)
+	default:
+		dbError(w, err)
 	}
 }
 
-// handleCreatePasskey makes a virtual passkey and stores it as pending.
+// Passkeys returns all passkeys.
+func (s *Store) Passkeys(ctx context.Context) ([]Passkey, error) {
+	return listPasskeys(ctx, s.db, "")
+}
+
+// CreatePasskey makes a virtual passkey and stores it as pending. It returns
+// it and the credential for the server. Call ConfirmPasskey once the server
+// accepted it, or DiscardPasskey.
+func (s *Store) CreatePasskey(ctx context.Context, opts webauthn.CreationOptions, origin string) (Passkey, json.RawMessage, error) {
+	var lookupErr error
+	exists := func(rpID string, credID []byte) bool {
+		var n int
+		err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM passkeys WHERE rp_id = ? AND credential_id = ? AND status = ?`,
+			rpID, webauthn.EncodeBinary(credID), statusConfirmed).Scan(&n)
+		if err != nil {
+			lookupErr = err
+		}
+		return n > 0
+	}
+	pk, cred, err := webauthn.Create(opts, origin, exists)
+	if lookupErr != nil {
+		return Passkey{}, nil, lookupErr
+	}
+	if err != nil {
+		return Passkey{}, nil, errAuthenticator{err}
+	}
+	der, err := webauthn.MarshalPrivateKey(pk.PrivateKey)
+	if err != nil {
+		return Passkey{}, nil, errAuthenticator{err}
+	}
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO passkeys (kind, status, rp_id, origin, credential_id, user_id, user_name, display_name, public_key, private_key, sign_count, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+		kindVirtual, statusPending, pk.RPID, strings.TrimSuffix(origin, "/"), webauthn.EncodeBinary(pk.CredentialID),
+		webauthn.EncodeBinary(pk.UserID), pk.UserName, pk.DisplayName, webauthn.EncodeBinary(pk.PublicKey()), der, now())
+	if err != nil {
+		return Passkey{}, nil, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return Passkey{}, nil, err
+	}
+	p, err := getPasskey(ctx, s.db, id)
+	return p, cred, err
+}
+
+// SignWithPasskey answers a login challenge with a virtual passkey: the one
+// with the given id or, if that is 0, the most recently used one that the
+// options allow. It returns that one and the credential for the server.
+func (s *Store) SignWithPasskey(ctx context.Context, opts webauthn.RequestOptions, origin string, id int64) (Passkey, json.RawMessage, error) {
+	rpID, err := opts.ResolveRPID(origin)
+	if err != nil {
+		return Passkey{}, nil, errAuthenticator{err}
+	}
+	var p Passkey
+	var cred json.RawMessage
+	err = s.inTx(ctx, func(tx *sql.Tx) error {
+		chosen, chosenID, err := choosePasskey(ctx, tx, opts, rpID, id)
+		if err != nil {
+			return err
+		}
+		if cred, err = webauthn.Get(opts, origin, chosen); err != nil {
+			return errAuthenticator{err}
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE passkeys SET sign_count = ?, last_used_at = ? WHERE id = ?`,
+			chosen.SignCount, now(), chosenID); err != nil {
+			return err
+		}
+		p, err = getPasskey(ctx, tx, chosenID)
+		return err
+	})
+	return p, cred, err
+}
+
+func choosePasskey(ctx context.Context, tx *sql.Tx, opts webauthn.RequestOptions, rpID string, wantID int64) (*webauthn.Passkey, int64, error) {
+	query := `SELECT id, credential_id, user_id, user_name, display_name, private_key, sign_count FROM passkeys
+		WHERE kind = ? AND status = ? AND rp_id = ?`
+	args := []any{kindVirtual, statusConfirmed, rpID}
+	if wantID != 0 {
+		query += ` AND id = ?`
+		args = append(args, wantID)
+	}
+	query += ` ORDER BY COALESCE(last_used_at, created_at) DESC, id DESC`
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = rows.Close() }()
+	considered := 0
+	for rows.Next() {
+		var id int64
+		var credID, userID string
+		var der []byte
+		pk := &webauthn.Passkey{RPID: rpID}
+		if err := rows.Scan(&id, &credID, &userID, &pk.UserName, &pk.DisplayName, &der, &pk.SignCount); err != nil {
+			return nil, 0, err
+		}
+		considered++
+		if pk.CredentialID, err = webauthn.DecodeBinary(credID); err != nil {
+			continue
+		}
+		if ok, err := opts.Allows(pk.CredentialID); err != nil {
+			return nil, 0, errAuthenticator{err}
+		} else if !ok {
+			continue
+		}
+		pk.UserID, _ = webauthn.DecodeBinary(userID)
+		if pk.PrivateKey, err = webauthn.ParsePrivateKey(der); err != nil {
+			return nil, 0, fmt.Errorf("passkey %d has a bad private key: %w", id, err)
+		}
+		return pk, id, nil
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	switch {
+	case wantID != 0 && considered == 0:
+		return nil, 0, errNoPasskey(fmt.Sprintf("passkey %d is not a confirmed grpcui passkey for %s", wantID, rpID))
+	case considered == 0:
+		return nil, 0, errNoPasskey("grpcui has no confirmed passkeys for " + rpID + "; run a registration flow first")
+	}
+	return nil, 0, errNoPasskey("the server's allowCredentials doesn't include any of grpcui's passkeys for " + rpID)
+}
+
+// ConfirmPasskey keeps a passkey that the server accepted.
+func (s *Store) ConfirmPasskey(ctx context.Context, id int64) (bool, error) {
+	return s.changeOne(ctx, `UPDATE passkeys SET status = ? WHERE id = ?`, statusConfirmed, id)
+}
+
+// DiscardPasskey removes a passkey that the server didn't accept. It leaves
+// confirmed ones alone.
+func (s *Store) DiscardPasskey(ctx context.Context, id int64) error {
+	_, err := s.changeOne(ctx, `DELETE FROM passkeys WHERE id = ? AND status = ?`, id, statusPending)
+	return err
+}
+
 func (s *Store) handleCreatePasskey(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Options *webauthn.CreationOptions `json:"options"`
@@ -116,56 +269,14 @@ func (s *Store) handleCreatePasskey(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "options is required", http.StatusBadRequest)
 		return
 	}
-	ctx := r.Context()
-	var lookupErr error
-	exists := func(rpID string, credID []byte) bool {
-		var n int
-		err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM passkeys WHERE rp_id = ? AND credential_id = ? AND status = ?`,
-			rpID, webauthn.EncodeBinary(credID), statusConfirmed).Scan(&n)
-		if err != nil {
-			lookupErr = err
-		}
-		return n > 0
-	}
-	pk, cred, err := webauthn.Create(*body.Options, body.Origin, exists)
-	if lookupErr != nil {
-		dbError(w, lookupErr)
-		return
-	}
+	p, cred, err := s.CreatePasskey(r.Context(), *body.Options, body.Origin)
 	if err != nil {
-		optionsError(w, err)
-		return
-	}
-	der, err := webauthn.MarshalPrivateKey(pk.PrivateKey)
-	if err != nil {
-		optionsError(w, err)
-		return
-	}
-	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO passkeys (kind, status, rp_id, origin, credential_id, user_id, user_name, display_name, public_key, private_key, sign_count, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
-		kindVirtual, statusPending, pk.RPID, strings.TrimSuffix(body.Origin, "/"), webauthn.EncodeBinary(pk.CredentialID),
-		webauthn.EncodeBinary(pk.UserID), pk.UserName, pk.DisplayName, webauthn.EncodeBinary(pk.PublicKey()), der, now())
-	if err != nil {
-		dbError(w, err)
-		return
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		dbError(w, err)
-		return
-	}
-	p, err := getPasskey(ctx, s.db, id)
-	if err != nil {
-		dbError(w, err)
+		passkeyError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"passkey": p, "credential": cred})
 }
 
-// handleSignWithPasskey answers a login challenge with a virtual passkey:
-// the one given by id or, if none is given, the most recently used one that
-// the options allow.
 func (s *Store) handleSignWithPasskey(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Options *webauthn.RequestOptions `json:"options"`
@@ -179,101 +290,9 @@ func (s *Store) handleSignWithPasskey(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "options is required", http.StatusBadRequest)
 		return
 	}
-	rpID, err := body.Options.ResolveRPID(body.Origin)
+	p, cred, err := s.SignWithPasskey(r.Context(), *body.Options, body.Origin, body.ID)
 	if err != nil {
-		optionsError(w, err)
-		return
-	}
-
-	ctx := r.Context()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		dbError(w, err)
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	query := `SELECT id, credential_id, user_id, user_name, display_name, private_key, sign_count FROM passkeys
-		WHERE kind = ? AND status = ? AND rp_id = ?`
-	args := []any{kindVirtual, statusConfirmed, rpID}
-	if body.ID != 0 {
-		query += ` AND id = ?`
-		args = append(args, body.ID)
-	}
-	query += ` ORDER BY COALESCE(last_used_at, created_at) DESC, id DESC`
-	rows, err := tx.QueryContext(ctx, query, args...)
-	if err != nil {
-		dbError(w, err)
-		return
-	}
-	var chosen *webauthn.Passkey
-	var chosenID int64
-	considered := 0
-	for rows.Next() && chosen == nil {
-		var id int64
-		var credID, userID string
-		var der []byte
-		pk := &webauthn.Passkey{RPID: rpID}
-		if err := rows.Scan(&id, &credID, &userID, &pk.UserName, &pk.DisplayName, &der, &pk.SignCount); err != nil {
-			_ = rows.Close()
-			dbError(w, err)
-			return
-		}
-		considered++
-		if pk.CredentialID, err = webauthn.DecodeBinary(credID); err != nil {
-			continue
-		}
-		if ok, err := body.Options.Allows(pk.CredentialID); err != nil {
-			_ = rows.Close()
-			optionsError(w, err)
-			return
-		} else if !ok {
-			continue
-		}
-		pk.UserID, _ = webauthn.DecodeBinary(userID)
-		if pk.PrivateKey, err = webauthn.ParsePrivateKey(der); err != nil {
-			_ = rows.Close()
-			dbError(w, fmt.Errorf("passkey %d has a bad private key: %w", id, err))
-			return
-		}
-		chosen, chosenID = pk, id
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		dbError(w, err)
-		return
-	}
-	_ = rows.Close()
-
-	if chosen == nil {
-		switch {
-		case body.ID != 0 && considered == 0:
-			http.Error(w, fmt.Sprintf("passkey %d is not a confirmed grpcui passkey for %s", body.ID, rpID), http.StatusUnprocessableEntity)
-		case considered == 0:
-			http.Error(w, "grpcui has no confirmed passkeys for "+rpID+"; run a registration flow first", http.StatusUnprocessableEntity)
-		default:
-			http.Error(w, "the server's allowCredentials doesn't include any of grpcui's passkeys for "+rpID, http.StatusUnprocessableEntity)
-		}
-		return
-	}
-
-	cred, err := webauthn.Get(*body.Options, body.Origin, chosen)
-	if err != nil {
-		optionsError(w, err)
-		return
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE passkeys SET sign_count = ?, last_used_at = ? WHERE id = ?`,
-		chosen.SignCount, now(), chosenID); err != nil {
-		dbError(w, err)
-		return
-	}
-	if err := tx.Commit(); err != nil {
-		dbError(w, err)
-		return
-	}
-	p, err := getPasskey(ctx, s.db, chosenID)
-	if err != nil {
-		dbError(w, err)
+		passkeyError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"passkey": p, "credential": cred})
@@ -395,10 +414,10 @@ func (s *Store) handleDeletePasskey(w http.ResponseWriter, r *http.Request) {
 
 // ----- flows -----
 
-// flow is a saved passkey flow: which RPCs begin and finish a passkey
+// PasskeyFlow is a saved passkey flow: which RPCs begin and finish a passkey
 // ceremony and how their fields map to and from the passkey. The web form
 // defines and runs it; the store only checks its outline.
-type flow struct {
+type PasskeyFlow struct {
 	ID        int64           `json:"id"`
 	Name      string          `json:"name"`
 	Kind      string          `json:"kind"`
@@ -441,35 +460,38 @@ func parseFlow(raw json.RawMessage) (validFlow, error) {
 
 const flowColumns = `id, name, kind, flow, created_at, updated_at`
 
-func scanFlow(row interface{ Scan(...any) error }) (flow, error) {
-	var f flow
+func scanFlow(row interface{ Scan(...any) error }) (PasskeyFlow, error) {
+	var f PasskeyFlow
 	var body string
 	err := row.Scan(&f.ID, &f.Name, &f.Kind, &body, &f.CreatedAt, &f.UpdatedAt)
 	f.Flow = json.RawMessage(body)
 	return f, err
 }
 
-func (s *Store) getFlow(ctx context.Context, id int64) (flow, error) {
+func (s *Store) getFlow(ctx context.Context, id int64) (PasskeyFlow, error) {
 	return scanFlow(s.db.QueryRowContext(ctx, `SELECT `+flowColumns+` FROM passkey_flows WHERE id = ?`, id))
 }
 
-func (s *Store) handleListFlows(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.db.QueryContext(r.Context(), `SELECT `+flowColumns+` FROM passkey_flows ORDER BY name, id`)
+func listPasskeyFlows(ctx context.Context, q querier) ([]PasskeyFlow, error) {
+	rows, err := q.QueryContext(ctx, `SELECT `+flowColumns+` FROM passkey_flows ORDER BY name, id`)
 	if err != nil {
-		dbError(w, err)
-		return
+		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	items := []flow{}
+	items := []PasskeyFlow{}
 	for rows.Next() {
 		f, err := scanFlow(rows)
 		if err != nil {
-			dbError(w, err)
-			return
+			return nil, err
 		}
 		items = append(items, f)
 	}
-	if err := rows.Err(); err != nil {
+	return items, rows.Err()
+}
+
+func (s *Store) handleListFlows(w http.ResponseWriter, r *http.Request) {
+	items, err := listPasskeyFlows(r.Context(), s.db)
+	if err != nil {
 		dbError(w, err)
 		return
 	}

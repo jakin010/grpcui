@@ -25,7 +25,7 @@ func TestPasskeyLifecycle(t *testing.T) {
 		"user":{"id":%q,"name":"alice"},"pubKeyCredParams":[{"type":"public-key","alg":-7}]}}`,
 		randomB64(32), randomB64(16))
 	var created struct {
-		Passkey    passkey        `json:"passkey"`
+		Passkey    Passkey        `json:"passkey"`
 		Credential map[string]any `json:"credential"`
 	}
 	mustDo(t, h, "POST", "/passkeys/create", createBody, http.StatusOK, &created)
@@ -47,7 +47,7 @@ func TestPasskeyLifecycle(t *testing.T) {
 	mustDo(t, h, "POST", fmt.Sprintf("/passkeys/%d/confirm", pk.ID), "", http.StatusOK, nil)
 
 	var signed struct {
-		Passkey    passkey        `json:"passkey"`
+		Passkey    Passkey        `json:"passkey"`
 		Credential map[string]any `json:"credential"`
 	}
 	mustDo(t, h, "POST", "/passkeys/sign", signBody(""), http.StatusOK, &signed)
@@ -97,7 +97,7 @@ func TestRecordDevicePasskey(t *testing.T) {
 	h := s.Handler()
 	cred := randomB64(16)
 	body := fmt.Sprintf(`{"rpId":"localhost","origin":"http://localhost:8080","credentialId":%q,"userName":"bob"}`, cred)
-	var p passkey
+	var p Passkey
 	mustDo(t, h, "POST", "/passkeys", body, http.StatusOK, &p)
 	if p.Kind != kindDevice || p.Status != statusPending {
 		t.Errorf("recorded = %+v", p)
@@ -113,7 +113,7 @@ func TestRecordDevicePasskey(t *testing.T) {
 func TestFlows(t *testing.T) {
 	s, _ := openTestStore(t)
 	h := s.Handler()
-	var f flow
+	var f PasskeyFlow
 	mustDo(t, h, "POST", "/flows", `{"name":" Login alice ","kind":"login","flow":{"b":1,"a":{"y":2,"x":1}}}`, http.StatusOK, &f)
 	if f.Name != "Login alice" || string(f.Flow) != `{"a":{"x":1,"y":2},"b":1}` {
 		t.Errorf("added flow = %+v (%s)", f, f.Flow)
@@ -122,7 +122,7 @@ func TestFlows(t *testing.T) {
 	if f.Kind != "register" {
 		t.Errorf("updated flow = %+v", f)
 	}
-	var list struct{ Items []flow }
+	var list struct{ Items []PasskeyFlow }
 	mustDo(t, h, "GET", "/flows", "", http.StatusOK, &list)
 	if len(list.Items) != 1 {
 		t.Errorf("list = %+v", list)

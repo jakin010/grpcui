@@ -157,6 +157,10 @@ var migrations = []migration{
 	CREATE TRIGGER environments_renamed AFTER UPDATE OF name ON environments WHEN OLD.name <> NEW.name BEGIN
 		DELETE FROM assistant_permissions WHERE environment_id = OLD.id;
 	END;`},
+	// 6: environments that the assistant made, which are the only ones it
+	// can change, and the headers that its calls in them send
+	{sql: `ALTER TABLE environments ADD COLUMN source TEXT NOT NULL DEFAULT '';
+	ALTER TABLE environments ADD COLUMN headers TEXT NOT NULL DEFAULT '[]';`},
 }
 
 // Store is a SQLite database of request history, saved requests, drafts,
@@ -168,9 +172,10 @@ type Store struct {
 	onChange func(topic string)
 }
 
-// OnChange sets a function to call after each change of "history", or of
-// "settings" (request headers, environments and which one is selected), made
-// through this Store. Changes of permissions are not reported. Set it before
+// OnChange sets a function to call after each change of "history", of
+// "settings" (request headers, environments and which one is selected), or of
+// "library" (flows, passkeys and saved requests, if changed by the
+// assistant), made through this Store. Changes of permissions are not reported. Set it before
 // using the Store. The function must not block.
 func (s *Store) OnChange(fn func(topic string)) {
 	s.onChange = fn

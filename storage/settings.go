@@ -52,6 +52,17 @@ type CallContext struct {
 // CallContext reads what a call to the server with the given id depends on.
 // It reads it all in one transaction, which doesn't wait for writers.
 func (s *Store) CallContext(ctx context.Context, serverID string) (*CallContext, error) {
+	return s.callContext(ctx, serverID, nil)
+}
+
+// CallContextIn is CallContext with the given environment (0 for none) in
+// place of the selected one. It returns ErrEnvironmentChanged if there is no
+// such environment.
+func (s *Store) CallContextIn(ctx context.Context, serverID string, environmentID int64) (*CallContext, error) {
+	return s.callContext(ctx, serverID, &environmentID)
+}
+
+func (s *Store) callContext(ctx context.Context, serverID string, in *int64) (*CallContext, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
@@ -66,6 +77,9 @@ func (s *Store) CallContext(ctx context.Context, serverID string) (*CallContext,
 	if err != nil {
 		return nil, err
 	}
+	if in != nil {
+		set.EnvironmentID = *in
+	}
 	cc := &CallContext{Environments: envs, Scopes: set.Scopes}
 	var envID int64
 	for i := range envs {
@@ -76,6 +90,9 @@ func (s *Store) CallContext(ctx context.Context, serverID string) (*CallContext,
 			cc.Environment = &envs[i]
 			envID = envs[i].ID
 		}
+	}
+	if in != nil && envID != *in {
+		return nil, ErrEnvironmentChanged
 	}
 	all, err := listPermissions(ctx, tx, serverID)
 	if err != nil {

@@ -16,12 +16,17 @@ const globalsName = "Globals"
 
 // Environment is a named set of variables, as sent and returned by the API.
 type Environment struct {
-	ID        int64      `json:"id"`
-	Name      string     `json:"name"`
-	Global    bool       `json:"global"`
-	Vars      []Variable `json:"vars"`
-	CreatedAt string     `json:"createdAt"`
-	UpdatedAt string     `json:"updatedAt"`
+	ID     int64      `json:"id"`
+	Name   string     `json:"name"`
+	Global bool       `json:"global"`
+	Vars   []Variable `json:"vars"`
+	// Source is SourceAssistant if the assistant made it, or "".
+	Source string `json:"source,omitempty"`
+	// Headers are sent with the assistant's calls in this environment, on top
+	// of the global ones. Only environments made by the assistant have them.
+	Headers   []HeaderRow `json:"headers,omitempty"`
+	CreatedAt string      `json:"createdAt"`
+	UpdatedAt string      `json:"updatedAt"`
 }
 
 // Variable is one variable of an environment. The web form substitutes
@@ -82,12 +87,12 @@ func parseEnvironment(raw json.RawMessage) (validEnvironment, error) {
 	return v, nil
 }
 
-const environmentColumns = `id, name, is_global, vars, created_at, updated_at`
+const environmentColumns = `id, name, is_global, vars, source, headers, created_at, updated_at`
 
 func scanEnvironment(row interface{ Scan(...any) error }) (Environment, error) {
 	var e Environment
-	var body string
-	if err := row.Scan(&e.ID, &e.Name, &e.Global, &body, &e.CreatedAt, &e.UpdatedAt); err != nil {
+	var body, headers string
+	if err := row.Scan(&e.ID, &e.Name, &e.Global, &body, &e.Source, &headers, &e.CreatedAt, &e.UpdatedAt); err != nil {
 		return e, err
 	}
 	if err := json.Unmarshal([]byte(body), &e.Vars); err != nil {
@@ -96,7 +101,7 @@ func scanEnvironment(row interface{ Scan(...any) error }) (Environment, error) {
 	if e.Vars == nil {
 		e.Vars = []Variable{}
 	}
-	return e, nil
+	return e, json.Unmarshal([]byte(headers), &e.Headers)
 }
 
 func (s *Store) getEnvironment(ctx context.Context, id int64) (Environment, error) {

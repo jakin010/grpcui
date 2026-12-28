@@ -154,7 +154,7 @@ func TestRPCFlows(t *testing.T) {
 	steps := `[{"type":"rpc","service":"auth.Auth","method":"Refresh","request":{"data":{"token":"{{refresh}}"}},
 		"extract":[{"var":"access","from":"response","path":"accessToken","saveTo":"env"}]},
 		{"type":"passkey","passkeyFlowId":3}]`
-	var f rpcFlow
+	var f RPCFlow
 	mustDo(t, h, "POST", "/rpcflows", flowJSON("refresh", steps), 200, &f)
 	if f.ID == 0 || f.Name != "refresh" || !strings.Contains(string(f.Flow), `"Refresh"`) {
 		t.Fatalf("added = %+v", f)
@@ -166,7 +166,7 @@ func TestRPCFlows(t *testing.T) {
 	mustDo(t, h, "PUT", "/rpcflows/999", flowJSON("x", "[]"), 404, nil)
 
 	// input steps and branches are kept
-	var branchy rpcFlow
+	var branchy RPCFlow
 	mustDo(t, h, "POST", "/rpcflows", `{"name":"branchy","flow":{"steps":[`+
 		`{"id":"s1","type":"rpc","service":"a.B","method":"C","branches":[{"when":{"code":"ALREADY_EXISTS"},"then":{"goto":"s2"}},{"when":{"field":"denied"},"then":{"end":"outcome","label":"Denied"}}]},`+
 		`{"id":"s2","type":"input","var":"code","label":"Code","choices":{"from":"{{copies}}","labelPath":"name","valuePath":"id"},"branches":[{"when":{"error":true},"then":{"end":"fail"}}]}]}}`, 200, &branchy)
@@ -176,7 +176,7 @@ func TestRPCFlows(t *testing.T) {
 	mustDo(t, h, "DELETE", fmt.Sprintf("/rpcflows/%d", branchy.ID), "", 204, nil)
 
 	// generated values are kept
-	var g rpcFlow
+	var g RPCFlow
 	mustDo(t, h, "POST", "/rpcflows", `{"name":"signup","flow":{"generate":[{"var":"email","value":"qa+{{$timestamp}}@example.com","saveTo":"env"}],"steps":[]}}`, 200, &g)
 	if !strings.Contains(string(g.Flow), `"generate":[{"saveTo":"env","value":"qa+{{$timestamp}}@example.com","var":"email"}]`) {
 		t.Errorf("flow with generated values = %s", g.Flow)
@@ -219,7 +219,7 @@ func TestRPCFlows(t *testing.T) {
 	if res.Imported != 1 || res.Skipped != 1 || res.Renamed != 1 || res.Items[0].ID != f.ID || res.Items[1].Name != "renamed (2)" {
 		t.Errorf("import = %+v", res)
 	}
-	var l struct{ Items []rpcFlow }
+	var l struct{ Items []RPCFlow }
 	mustDo(t, h, "GET", "/rpcflows", "", 200, &l)
 	if len(l.Items) != 2 {
 		t.Errorf("flows = %+v", l.Items)
@@ -231,7 +231,7 @@ func TestRPCFlows(t *testing.T) {
 func TestImportPasskeyFlows(t *testing.T) {
 	s, _ := openTestStore(t)
 	h := s.Handler()
-	var stored flow
+	var stored PasskeyFlow
 	mustDo(t, h, "POST", "/flows", `{"name":"login","kind":"login","flow":{"origin":"https://localhost"}}`, 200, &stored)
 
 	var res importResult
@@ -250,7 +250,7 @@ func TestImportPasskeyFlows(t *testing.T) {
 	}
 	// nothing is imported if any item is bad
 	mustDo(t, h, "POST", "/flows/import", `[{"name":"new","kind":"login","flow":{}},{"name":"bad","kind":"x","flow":{}}]`, 400, nil)
-	var l struct{ Items []flow }
+	var l struct{ Items []PasskeyFlow }
 	mustDo(t, h, "GET", "/flows", "", 200, &l)
 	if len(l.Items) != 3 {
 		t.Errorf("%d flows, want 3", len(l.Items))
@@ -313,7 +313,7 @@ func TestMigrateToWorkspace(t *testing.T) {
 	if len(envs.Items) != 1 || !envs.Items[0].Global {
 		t.Errorf("environments after migration = %+v", envs.Items)
 	}
-	var flows struct{ Items []flow }
+	var flows struct{ Items []PasskeyFlow }
 	mustDo(t, h, "GET", "/flows", "", 200, &flows)
 	if len(flows.Items) != 1 {
 		t.Errorf("passkey flows after migration = %+v", flows.Items)
