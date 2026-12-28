@@ -28,6 +28,7 @@ const (
 	approvedOnce   = "once"
 	approvedAlways = "always"
 	approvedByRule = "rule"
+	approvedAll    = "all" // by Options.AllowAll
 )
 
 // Answers of the user.
@@ -62,6 +63,7 @@ type approvals struct {
 	store   permissionStore
 	target  string // of permissions
 	events  *events
+	all     bool // Options.AllowAll
 	timeout time.Duration
 	pageURL func() string
 	grace   time.Duration
@@ -87,7 +89,7 @@ type outcome struct {
 }
 
 func newApprovals(store permissionStore, target string, ev *events, opts Options) *approvals {
-	a := &approvals{store: store, target: target, events: ev, timeout: opts.ApprovalTimeout, pageURL: opts.PageURL,
+	a := &approvals{store: store, target: target, events: ev, all: opts.AllowAll, timeout: opts.ApprovalTimeout, pageURL: opts.PageURL,
 		grace: pageGrace, running: map[*context.CancelCauseFunc]bool{}, changes: make(chan struct{})}
 	if a.timeout <= 0 {
 		a.timeout = defaultApprovalTimeout
@@ -97,13 +99,17 @@ func newApprovals(store permissionStore, target string, ev *events, opts Options
 
 // refuse is called instead of ask for a call that can't be sent because of a
 // secret's value. It returns what ask would for a valid call, unless there is
-// a page where the user would have seen that one.
+// a page where the user would have seen that one. If all calls are allowed, the
+// assistant could learn as much from calls that are sent.
 func (a *approvals) refuse(ctx context.Context, err error) error {
 	a.mu.Lock()
 	full := a.canStart(len(a.waiting) >= maxWaiting)
 	a.mu.Unlock()
 	if full != nil {
 		return full
+	}
+	if a.all {
+		return err
 	}
 	noPage := time.NewTimer(a.grace)
 	defer noPage.Stop()
@@ -119,6 +125,9 @@ func (a *approvals) refuse(ctx context.Context, err error) error {
 
 // ask returns once the user allowed the call, or an error if they didn't.
 func (a *approvals) ask(ctx context.Context, call *preparedCall) (grant, error) {
+	if a.all {
+		return grant{approvedAll, true}, nil
+	}
 	if call.covered() {
 		return grant{approvedByRule, call.permission.ShowValues}, nil
 	}

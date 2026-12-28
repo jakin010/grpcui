@@ -141,6 +141,7 @@ ends it at once.
 | `-mcp` | false | Serve an MCP server at `/mcp` (below `-base-path`), so that an AI assistant can call methods. The web UI asks you before it does. Needs a database: grpcui doesn't start without one. |
 | `-mcp-token-file file` | | A file with a token of at least 32 characters that MCP clients must send as `Authorization: Bearer`. Only protects `/mcp`, not the web UI. Required with `-mcp` when `-bind` isn't a loopback address. |
 | `-mcp-approval-timeout n` | 120 | Seconds a call waits for you to allow it, from 5 to 3600. |
+| `-mcp-allow-all` | false | Send every call from the assistant right away, without asking you, and let it see the values in the answers. Also for methods that change or delete data, so only for development and test servers. See [Allowing all calls](mcp.md#allowing-all-calls). |
 
 See [AI assistants (MCP)](mcp.md), also for what this doesn't protect against.
 

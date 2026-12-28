@@ -24,11 +24,13 @@ type ui struct {
 	answers *answers
 	events  *events
 	clients func() []string // names of those that are connected
-	mux     http.ServeMux
+	// allowAll is Options.AllowAll.
+	allowAll bool
+	mux      http.ServeMux
 }
 
-func newUI(host standalone.MCPHost, store reader, a *approvals, ans *answers, ev *events, clients func() []string) http.Handler {
-	u := &ui{host: host, store: store, approve: a, answers: ans, events: ev, clients: clients}
+func newUI(host standalone.MCPHost, store reader, a *approvals, ans *answers, ev *events, clients func() []string, allowAll bool) http.Handler {
+	u := &ui{host: host, store: store, approve: a, answers: ans, events: ev, clients: clients, allowAll: allowAll}
 	u.mux.HandleFunc("GET /events", func(w http.ResponseWriter, r *http.Request) {
 		ev.serve(w, r, r.Header.Get(csrfHeader))
 	})
@@ -94,7 +96,7 @@ func (u *ui) getState(w http.ResponseWriter, r *http.Request) {
 		}
 		views = append(views, v)
 	}
-	writeJSON(w, map[string]any{"paused": paused, "clients": u.clients(), "approvals": views, "permissions": perms})
+	writeJSON(w, map[string]any{"paused": paused, "allowAll": u.allowAll, "clients": u.clients(), "approvals": views, "permissions": perms})
 }
 
 func (u *ui) postAnswer(w http.ResponseWriter, r *http.Request) {

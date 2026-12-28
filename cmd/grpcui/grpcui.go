@@ -208,7 +208,8 @@ var (
 		as if given with -allow-host. Example: "http://localhost:9000/".`))
 	mcpEnabled = flags.Bool("mcp", false, prettify(`
 		Serve an MCP server at /mcp (under -base-path), so that an AI assistant
-		can call methods. The web UI asks you before it does. This needs a
+		can call methods. The web UI asks you before it does, unless you use
+		-mcp-allow-all. This needs a
 		database (see -db).`))
 	mcpTokenFile = flags.String("mcp-token-file", "", prettify(`
 		The name of a file with a token of at least 32 characters, which MCP
@@ -218,6 +219,12 @@ var (
 	mcpApprovalTimeout = flags.Float64("mcp-approval-timeout", 120, prettify(`
 		The maximum time, in seconds, that a call from an AI assistant waits for
 		you to allow it. From 5 to 3600.`))
+	mcpAllowAll = flags.Bool("mcp-allow-all", false, prettify(`
+		Send every call from an AI assistant right away, without asking you,
+		and let it see the values in the answers. That includes methods that
+		change or delete data, so only use this with a server for development
+		or testing. Use -service or -method to limit which methods the
+		assistant can call.`))
 	basePath = flags.String("base-path", "/", prettify(`
 		The path on which the web UI is exposed.
 		Defaults to slash ("/"), which is the root of the server.
@@ -840,6 +847,7 @@ func main() {
 		}
 		mcpServer, err = mcpserver.New(store, mcpserver.Options{
 			BearerToken:     mcpToken,
+			AllowAll:        *mcpAllowAll,
 			ApprovalTimeout: floatSecondsToDuration(*mcpApprovalTimeout),
 			MaxCallTime:     floatSecondsToDuration(*maxTime),
 			SecretHeaders:   reflHeaders,
@@ -1123,6 +1131,9 @@ func checkMCPFlags() (token, problem string) {
 			return "", fmt.Sprintf("With -bind=%s, -mcp needs -mcp-token-file, so that others on the network can't call methods through it.", *bind)
 		}
 		warn("Anyone who can open the web UI can allow the assistant's calls. The MCP token only protects /mcp.")
+	}
+	if *mcpAllowAll {
+		warn("The assistant can call every method in the web UI without asking you, also those that change or delete data (-mcp-allow-all).")
 	}
 	if len(prsvHeaders) > 0 {
 		warn("The -preserve-header argument doesn't apply to the assistant's calls.")

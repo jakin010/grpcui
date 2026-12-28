@@ -37,6 +37,7 @@ type tools struct {
 	}
 	redact   *redactor
 	requests *requests
+	allowAll bool // Options.AllowAll
 }
 
 func (a *approvals) isPaused() bool {
@@ -191,6 +192,9 @@ func (t *tools) listMethods(ctx context.Context, _ *mcp.CallToolRequest, args li
 			if p.Service == service && p.Method == method {
 				m.Access, m.ResponseValues = "allowed", p.ShowValues
 			}
+		}
+		if t.allowAll {
+			m.Access, m.ResponseValues = "allowed", true
 		}
 		found = append(found, m)
 	}

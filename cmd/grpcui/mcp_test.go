@@ -46,3 +46,9 @@ func TestCheckMCPFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPAllowAllIsOff(t *testing.T) {
+	if f := flags.Lookup("mcp-allow-all"); f == nil || f.DefValue != "false" {
+		t.Errorf("%+v", f)
+	}
+}

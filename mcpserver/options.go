@@ -1,5 +1,6 @@
 // Package mcpserver lets AI assistants call gRPC methods through grpcui, with
-// the Model Context Protocol (MCP). The user allows calls in the web UI.
+// the Model Context Protocol (MCP). The user allows calls in the web UI, or all
+// of them in advance with Options.AllowAll.
 //
 // Three rules keep this safe. A call is prepared once: what the user is shown
 // is what is sent. The code of the MCP tools can only ask for permission;
@@ -28,6 +29,10 @@ type Options struct {
 	// ApprovalTimeout is how long a call waits for the user. The default is
 	// two minutes.
 	ApprovalTimeout time.Duration
+	// AllowAll sends every call right away, without asking the user, and lets
+	// the assistant see the values in the answers. The user can still pause
+	// the assistant. Secrets stay hidden.
+	AllowAll bool
 	// MaxCallTime limits how long calls may take, if it isn't zero.
 	MaxCallTime time.Duration
 	// SecretHeaders are more "name: value" headers that hold credentials,

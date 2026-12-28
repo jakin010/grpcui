@@ -3,7 +3,8 @@
 With `-mcp`, grpcui is also an [MCP](https://modelcontextprotocol.io) server. An AI assistant
 such as Claude Code can then find your methods, call them with your headers and variables,
 and read the answers. You are asked in the web UI before it calls a method, and it sees the
-values in an answer only if you say so.
+values in an answer only if you say so. To skip that, see
+[Allowing all calls](#allowing-all-calls).
 
 ```shell
 grpcui -mcp -port 8080 -plaintext localhost:9019
@@ -54,6 +55,28 @@ A call waits 120 seconds (see `-mcp-approval-timeout`). Then, or if the assistan
 no page is open, nothing is sent. The card ignores clicks for the first moment after it shows
 up, so that a click meant for something else doesn't answer it.
 
+### Allowing all calls
+
+```shell
+grpcui -mcp -mcp-allow-all -port 8080 -plaintext localhost:9019
+```
+
+With `-mcp-allow-all`, every call is sent right away, without a card and without an open
+grpcui page, and the assistant sees the values in the answers. **That includes methods that
+change or delete data, and nobody checks a call first**, so only use it with a server for
+development or testing. What it means:
+
+- Limit what the assistant can call with `-service` and `-method`. That also limits the web UI.
+- The assistant may put your secret variables in any field or header, and leave out your
+  headers, without asking. It still [doesn't see their values](#what-is-hidden).
+- **Pause the assistant** in the [Assistant sheet](#the-assistant-button) still stops it, and
+  its calls are still in History.
+- Your own calls in history stay hidden from the assistant, except for methods you *always
+  allowed* with their values.
+- Nothing is added to **Always allowed**, so without the flag, grpcui asks you again.
+
+grpcui prints a warning when it starts, and the Assistant sheet shows one.
+
 ## The Assistant button
 
 The robot button in the top bar has a dot while a call waits or the assistant is paused. It
@@ -78,7 +101,7 @@ database, so they are gone after a restart.
 |---|---|---|
 | `list_methods` | Methods (whether each needs your OK), the selected environment, and the names of variables | no |
 | `describe_method` | A method's messages with their comments, and the names of the headers you have set for it | no |
-| `invoke_method` | Calls a method | unless allowed |
+| `invoke_method` | Calls a method | unless allowed, or with `-mcp-allow-all` |
 | `read_history` | Recent calls, the assistant's and yours. For your calls it sees which fields and headers were set, not their values, unless the method is allowed with values | no |
 
 A call uses the server grpcui is connected to, the environment selected in the web UI, and
@@ -141,7 +164,8 @@ It can't recognise a secret that
 
 An assistant can also check a guess of a secret with calls that are sent: with a method that
 sends back what it was sent, or by trying whether the server accepts a request. While no
-grpcui page is open, it isn't told whether a request with a secret in it is valid.
+grpcui page is open, it isn't told whether a request with a secret in it is valid, unless you
+use `-mcp-allow-all`.
 
 What the assistant itself wrote is not hidden from it.
 
@@ -163,6 +187,7 @@ removes its permissions.
 | `-mcp` | Serve the MCP server, at `/mcp` below `-base-path`. Needs a [database](command-line.md#database). |
 | `-mcp-token-file file` | A file with a token of at least 32 characters, which clients must send as `Authorization: Bearer …`. Required when `-bind` isn't a loopback address. |
 | `-mcp-approval-timeout seconds` | How long a call waits for you: 5 to 3600, 120 by default. |
+| `-mcp-allow-all` | Send every call without asking you. See [Allowing all calls](#allowing-all-calls). |
 
 With a token:
 
@@ -198,4 +223,4 @@ h := standalone.Handler(ch, target, methods, files,
 
 `WithMCP` needs `WithStorage` with the same store. It serves `/mcp`, and `/assistant/` for the
 page. Only requests to `/mcp` can carry the token (`Options.BearerToken`); put your own login in
-front of the rest if others can reach it.
+front of the rest if others can reach it. `Options.AllowAll` is `-mcp-allow-all`.

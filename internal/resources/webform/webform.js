@@ -11122,7 +11122,7 @@ window.initGRPCForm = function(cfg) {
     // allowed before wait here for an answer, in a card that isn't a dialog:
     // it must not take the focus from someone who is typing, or their next
     // Enter would answer it. What the assistant and the server wrote is shown
-    // as text, exactly as it was received.
+    // as text, exactly as it was received. With -mcp-allow-all, none wait.
     // ---------------------------------------------------------------------
 
     const ASK_DELAY_MS = 600; // clicks right after a card shows up weren't meant for it
@@ -11193,7 +11193,7 @@ window.initGRPCForm = function(cfg) {
     function updateAssistantButton() {
         const n = assistant.approvals.length;
         const btn = qs("#gu-assistant-btn");
-        const text = n ? "Assistant: " + plural(n, "call") + " waiting" : assistant.paused ? "Assistant (paused)" : "Assistant";
+        const text = n ? "Assistant: " + plural(n, "call") + " waiting" : assistant.paused ? "Assistant (paused)" : assistant.allowAll ? "Assistant (all calls allowed)" : "Assistant";
         btn.setAttribute("aria-label", text);
         btn.setAttribute("data-tooltip", text);
         btn.classList.toggle("waiting", n > 0);
@@ -11402,6 +11402,10 @@ window.initGRPCForm = function(cfg) {
         const pause = h("input", {type: "checkbox", class: "switch"});
         const notify = h("input", {type: "checkbox", class: "switch"});
         const perms = h("div");
+        const allowAll = h("div", {class: "alert alert-warning", hidden: true}, icon("alert", 16), h("div", {class: "alert-body"},
+            h("div", {class: "alert-title", text: "All calls are allowed"}),
+            h("div", {class: "alert-desc", text: "grpcui was started with -mcp-allow-all. The assistant calls methods without asking you, and sees the values in the answers. Pause it to stop that."})));
+        const permsUnused = h("p", {class: "muted text-sm", hidden: true, text: "These don't matter for new calls now, because all are allowed. The values switch still covers your own calls in history."});
         const setting = (input, label, hint) => h("label", {class: "dlg-switch"}, input,
             h("span", null, h("span", {class: "dlg-label", text: label}), h("span", {class: "dlg-hint", text: hint})));
 
@@ -11437,7 +11441,7 @@ window.initGRPCForm = function(cfg) {
         };
         const permRow = p => {
             const values = h("input", {type: "checkbox", class: "switch", checked: p.showValues, "aria-label": "Let the assistant see the values of " + p.method});
-            const remove = h("button", {type: "button", class: "btn btn-ghost btn-icon btn-xs", "aria-label": "Remove the permission for " + p.method, "data-tooltip": "Remove: ask again"}, icon("trash", 14));
+            const remove = h("button", {type: "button", class: "btn btn-ghost btn-icon btn-xs", "aria-label": "Remove the permission for " + p.method, "data-tooltip": assistant.allowAll ? "Remove" : "Remove: ask again"}, icon("trash", 14));
             values.addEventListener("change", () => changePerm(p, {method: "PUT", body: {showValues: values.checked}}));
             remove.addEventListener("click", () => changePerm(p, {method: "DELETE"}));
             return h("div", {class: "as-perm"},
@@ -11450,7 +11454,11 @@ window.initGRPCForm = function(cfg) {
         const render = () => {
             clients.textContent = assistant.clients.length ? "Connected: " + assistant.clients.map(showHidden).join(", ") : "Nothing is connected.";
             pause.checked = assistant.paused;
-            const now = JSON.stringify(assistant.permissions);
+            sheet.setDescription(about + (assistant.allowAll ? "" : " You are asked before it calls one."));
+            allowAll.hidden = !assistant.allowAll;
+            notifySetting.hidden = !!assistant.allowAll; // none will wait
+            permsUnused.hidden = !assistant.allowAll || assistant.permissions.length === 0;
+            const now = JSON.stringify([!!assistant.allowAll, assistant.permissions]);
             if (now === shownPerms) {
                 return;
             }
@@ -11458,22 +11466,25 @@ window.initGRPCForm = function(cfg) {
             const groups = new Map();
             assistant.permissions.forEach(p => groups.set(p.environmentId, (groups.get(p.environmentId) || []).concat([p])));
             perms.replaceChildren(...(groups.size === 0
-                ? [h("p", {class: "muted text-sm", text: "None. Choose Always allow when the assistant asks, and the method shows up here."})]
+                ? [h("p", {class: "muted text-sm", text: assistant.allowAll ? "None." : "None. Choose Always allow when the assistant asks, and the method shows up here."})]
                 : Array.from(groups.values()).map(list => h("div", {class: "as-group"},
                     h("div", {class: "md-title", text: envLabel(list[0].environment)}), list.map(permRow)))));
         };
-        openSheet({
+        const notifySetting = setting(notify, "Notify me on this computer when a call waits", "While this page is hidden.");
+        const about = "Lets an AI assistant call methods through grpcui, over MCP.";
+        const sheet = openSheet({
             title: "Assistant",
-            description: "Lets an AI assistant call methods through grpcui, over MCP. You are asked before it calls one.",
+            description: about,
             body: h("div", {class: "as-body"},
+                allowAll,
                 h("section", null, h("h3", {class: "as-title", text: "Connect"}),
                     copyRow("Address", url), copyRow("Claude Code", command),
                     h("p", {class: "muted text-sm", text: "If grpcui was started with -mcp-token-file, clients also need the header “Authorization: Bearer” with that token."}),
                     clients),
                 h("section", null, h("h3", {class: "as-title", text: "Control"}),
                     setting(pause, "Pause the assistant", "Denies waiting calls and stops running ones. Off again after a restart."),
-                    setting(notify, "Notify me on this computer when a call waits", "While this page is hidden.")),
-                h("section", null, h("h3", {class: "as-title", text: "Always allowed"}), perms)),
+                    notifySetting),
+                h("section", null, h("h3", {class: "as-title", text: "Always allowed"}), permsUnused, perms)),
             onClose: () => {
                 assistantView = null;
             },
