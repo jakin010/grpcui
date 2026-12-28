@@ -1,0 +1,381 @@
+package mcpserver
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/fullstorydev/grpcui/internal"
+	"github.com/fullstorydev/grpcui/storage"
+)
+
+const (
+	maxWaiting = 5
+	maxRunning = 8
+	// pageGrace is how long a call waits for a page to be opened. A page
+	// that is reloaded is gone for a moment.
+	pageGrace = 5 * time.Second
+	// slotWait is how long an allowed call waits for others to finish.
+	slotWait = 10 * time.Second
+)
+
+// How a call was allowed, as kept in history.
+const (
+	approvedOnce   = "once"
+	approvedAlways = "always"
+	approvedByRule = "rule"
+)
+
+// Answers of the user.
+const (
+	decisionOnce   = "once"
+	decisionAlways = "always"
+	decisionDeny   = "deny"
+)
+
+var (
+	errPaused       = &toolError{"paused", "The user has paused the assistant in grpcui. Nothing was sent."}
+	errDenied       = &toolError{"denied", "The user denied this call. Nothing was sent. Don't try again unless the user asks you to."}
+	errBusy         = &toolError{"busy", "Too many calls are waiting or running. Nothing was sent. Wait for them to finish."}
+	errNotWaiting   = errors.New("This call is no longer waiting.") //nolint:staticcheck // shown to the user
+	errBadDecision  = errors.New("the decision must be once, always or deny")
+	errCancelled    = errors.New("the call was cancelled")
+	errServerClosed = errors.New("grpcui is shutting down")
+)
+
+// grant is the user's permission to send a call.
+type grant struct {
+	how        string
+	showValues bool
+}
+
+// approvals keeps the calls that wait for the user.
+//
+// Whoever removes a call from waiting, with mu held, decides what happens to
+// it. That makes sure that a call has one outcome: one that timed out or was
+// cancelled can't be allowed anymore.
+type approvals struct {
+	store   permissionStore
+	target  string // of permissions
+	events  *events
+	timeout time.Duration
+	pageURL func() string
+	grace   time.Duration
+
+	mu      sync.Mutex
+	waiting []*approval // oldest first
+	paused  bool
+	running map[*context.CancelCauseFunc]bool
+	changes chan struct{} // closed and replaced when a call ends or on pause
+}
+
+// approval is a call that waits for the user.
+type approval struct {
+	id                 string
+	call               *preparedCall
+	createdAt, expires time.Time
+	result             chan outcome // has room for the one result
+}
+
+type outcome struct {
+	grant
+	err error
+}
+
+func newApprovals(store permissionStore, target string, ev *events, opts Options) *approvals {
+	a := &approvals{store: store, target: target, events: ev, timeout: opts.ApprovalTimeout, pageURL: opts.PageURL,
+		grace: pageGrace, running: map[*context.CancelCauseFunc]bool{}, changes: make(chan struct{})}
+	if a.timeout <= 0 {
+		a.timeout = defaultApprovalTimeout
+	}
+	return a
+}
+
+// refuse is called instead of ask for a call that can't be sent because of a
+// secret's value. It returns what ask would for a valid call, unless there is
+// a page where the user would have seen that one.
+func (a *approvals) refuse(ctx context.Context, err error) error {
+	a.mu.Lock()
+	full := a.canStart(len(a.waiting) >= maxWaiting)
+	a.mu.Unlock()
+	if full != nil {
+		return full
+	}
+	noPage := time.NewTimer(a.grace)
+	defer noPage.Stop()
+	select {
+	case <-a.events.pageOpen():
+		return err
+	case <-noPage.C:
+		return a.noPageError()
+	case <-ctx.Done():
+		return errCancelled
+	}
+}
+
+// ask returns once the user allowed the call, or an error if they didn't.
+func (a *approvals) ask(ctx context.Context, call *preparedCall) (grant, error) {
+	if call.covered() {
+		return grant{approvedByRule, call.permission.ShowValues}, nil
+	}
+	id := make([]byte, 16)
+	_, _ = rand.Read(id) // never fails
+	now := time.Now()
+	ap := &approval{id: hex.EncodeToString(id), call: call, createdAt: now, expires: now.Add(a.timeout), result: make(chan outcome, 1)}
+
+	a.mu.Lock()
+	if err := a.canStart(len(a.waiting) >= maxWaiting); err != nil {
+		a.mu.Unlock()
+		return grant{}, err
+	}
+	a.waiting = append(a.waiting, ap)
+	a.mu.Unlock()
+	a.events.publish(topicState)
+
+	timeout := time.NewTimer(a.timeout)
+	defer timeout.Stop()
+	noPage := time.NewTimer(a.grace)
+	defer noPage.Stop()
+	pageOpen := a.events.pageOpen()
+	for {
+		var err error
+		select {
+		case o := <-ap.result:
+			return o.grant, o.err
+		case <-pageOpen:
+			// closing it again doesn't matter: the user knows of the call
+			pageOpen = nil
+			noPage.Stop()
+			continue
+		case <-noPage.C:
+			if pageOpen == nil || isClosed(pageOpen) {
+				continue
+			}
+			err = a.noPageError()
+		case <-timeout.C:
+			err = toolErrorf("approval_timeout", "Nobody answered within %g seconds, so nothing was sent. "+
+				"Tell the user a call is waiting for their OK in grpcui, and try again when they're ready.", a.timeout.Seconds())
+		case <-ctx.Done():
+			err = errCancelled
+		}
+		if a.take(ap) {
+			a.events.publish(topicState)
+			return grant{}, err
+		}
+		// it was answered at the same time
+		o := <-ap.result
+		return o.grant, o.err
+	}
+}
+
+func isClosed(c <-chan struct{}) bool {
+	select {
+	case <-c:
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *approvals) noPageError() error {
+	where := "Ask them to open the grpcui page and try again."
+	if a.pageURL != nil {
+		if u := a.pageURL(); u != "" {
+			where = "Ask them to open " + u + " and try again."
+		}
+	}
+	return &toolError{"no_page_open", "Nothing was sent. The user has to allow this call in grpcui, but no grpcui page is open. " + where}
+}
+
+// canStart must be called with mu held.
+func (a *approvals) canStart(full bool) error {
+	switch {
+	case a.paused:
+		return errPaused
+	case full:
+		return errBusy
+	}
+	return nil
+}
+
+// take removes a waiting call. It returns false if it isn't waiting anymore.
+func (a *approvals) take(ap *approval) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.takeLocked(ap)
+}
+
+func (a *approvals) takeLocked(ap *approval) bool {
+	i := slices.Index(a.waiting, ap)
+	if i < 0 {
+		return false
+	}
+	a.waiting = slices.Delete(a.waiting, i, i+1)
+	return true
+}
+
+// begin is called right before a call is sent. It returns an error if the
+// call must not be sent after all. The context it returns is also cancelled
+// when the user pauses the assistant; done must be called after the call.
+func (a *approvals) begin(ctx context.Context) (running context.Context, done func(), err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	late := time.NewTimer(slotWait)
+	defer late.Stop()
+	for !a.paused && ctx.Err() == nil && len(a.running) >= maxRunning {
+		changes := a.changes
+		a.mu.Unlock()
+		timedOut := false
+		select {
+		case <-changes:
+		case <-ctx.Done():
+		case <-late.C:
+			timedOut = true
+		}
+		a.mu.Lock()
+		if timedOut {
+			break
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, nil, errCancelled
+	}
+	if err := a.canStart(len(a.running) >= maxRunning); err != nil {
+		return nil, nil, err
+	}
+	running, cancel := context.WithCancelCause(ctx)
+	a.running[&cancel] = true
+	return running, func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		delete(a.running, &cancel)
+		a.changedCalls()
+		cancel(nil)
+	}, nil
+}
+
+// The methods below are for the web UI only.
+
+// answer allows or denies a waiting call.
+func (a *approvals) answer(ctx context.Context, id, decision string, showValues bool) error {
+	if decision != decisionOnce && decision != decisionAlways && decision != decisionDeny {
+		return errBadDecision
+	}
+	if err := a.answerLocked(ctx, id, decision, showValues); err != nil {
+		return err
+	}
+	a.events.publish(topicState)
+	return nil
+}
+
+func (a *approvals) answerLocked(ctx context.Context, id, decision string, showValues bool) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	i := slices.IndexFunc(a.waiting, func(ap *approval) bool { return ap.id == id })
+	if i < 0 {
+		return errNotWaiting
+	}
+	ap := a.waiting[i]
+	switch decision {
+	case decisionDeny:
+		a.takeLocked(ap)
+		ap.result <- outcome{err: errDenied}
+	case decisionOnce:
+		a.takeLocked(ap)
+		ap.result <- outcome{grant: grant{approvedOnce, showValues}}
+	case decisionAlways:
+		// mu stays locked, so that the call can't end otherwise after the
+		// permission was stored. If that fails, it keeps waiting.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		c := ap.call
+		perm, err := a.store.Allow(ctx, storage.Permission{
+			Target: a.target, EnvironmentID: c.environmentID, Environment: c.environment,
+			Service: c.service, Method: c.method, ShowValues: showValues, Uses: c.uses,
+		})
+		if err != nil {
+			return err
+		}
+		a.takeLocked(ap)
+		ap.result <- outcome{grant: grant{approvedAlways, showValues}}
+		// others that it covers don't need an answer anymore
+		for _, other := range slices.Clone(a.waiting) {
+			o := *other.call
+			if o.service != perm.Service || o.method != perm.Method || o.environmentID != perm.EnvironmentID || o.environment != perm.Environment {
+				continue
+			}
+			o.permission = &perm
+			if o.covered() {
+				a.takeLocked(other)
+				other.result <- outcome{grant: grant{approvedByRule, perm.ShowValues}}
+			}
+		}
+	}
+	return nil
+}
+
+// setPaused stops or resumes the assistant. Pausing ends all its calls.
+func (a *approvals) setPaused(paused bool) {
+	a.mu.Lock()
+	changed := a.paused != paused
+	a.paused = paused
+	if paused {
+		a.endAll(errPaused)
+	}
+	a.mu.Unlock()
+	if changed {
+		a.events.publish(topicState)
+	}
+}
+
+// changedCalls wakes calls that wait for others. mu must be held.
+func (a *approvals) changedCalls() {
+	close(a.changes)
+	a.changes = make(chan struct{})
+}
+
+// endAll must be called with mu held.
+func (a *approvals) endAll(why error) {
+	for _, ap := range a.waiting {
+		ap.result <- outcome{err: why}
+	}
+	a.waiting = nil
+	a.changedCalls()
+	for cancel := range a.running {
+		(*cancel)(why)
+	}
+}
+
+func (a *approvals) close() {
+	a.mu.Lock()
+	a.paused = true
+	a.endAll(errServerClosed)
+	a.mu.Unlock()
+}
+
+func (a *approvals) list() (waiting []*approval, paused bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.waiting), a.paused
+}
+
+func (a *approvals) setShowValues(ctx context.Context, id int64, show bool) (bool, error) {
+	return a.changed(a.store.SetShowValues(ctx, a.target, id, show))
+}
+
+func (a *approvals) removePermission(ctx context.Context, id int64) (bool, error) {
+	return a.changed(a.store.RemovePermission(ctx, a.target, id))
+}
+
+func (a *approvals) changed(ok bool, err error) (bool, error) {
+	if err != nil {
+		internal.LogErrorf("failed to change a permission of the assistant: %v", err)
+	} else if ok {
+		a.events.publish(topicState)
+	}
+	return ok, err
+}

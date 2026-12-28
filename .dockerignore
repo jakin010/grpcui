@@ -1,0 +1,17 @@
+# Only what the Dockerfile copies, so that nothing else (such as a local
+# database or .env file) can end up in the build.
+*
+!*.go
+!go.mod
+!go.sum
+!VERSION
+!cmd
+!internal
+!mcpserver
+!standalone
+!storage
+**/*_test.go
+**/.env
+**/*.env
+**/*.db
+**/*.db-*

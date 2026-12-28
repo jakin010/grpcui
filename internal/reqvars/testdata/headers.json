@@ -1,0 +1,425 @@
+[
+ {
+  "name": "every layer",
+  "sent": [
+   [
+    "x",
+    "mtd"
+   ],
+   [
+    "X-",
+    "no"
+   ]
+  ],
+  "defaults": [
+   {
+    "name": "x",
+    "value": "def",
+    "enabled": true
+   }
+  ],
+  "scopes": {
+   "global": [
+    {
+     "name": "X",
+     "value": "glob",
+     "enabled": true
+    }
+   ],
+   "pkg:a": [
+    {
+     "name": "x",
+     "value": "pa",
+     "enabled": true
+    }
+   ],
+   "pkg:a.b": [
+    {
+     "name": "x",
+     "value": "pab",
+     "enabled": true
+    }
+   ],
+   "svc:a.b.Svc": [
+    {
+     "name": "x",
+     "value": "svc",
+     "enabled": true
+    }
+   ],
+   "mtd:a.b.Svc.M": [
+    {
+     "name": "X-",
+     "value": "no",
+     "enabled": true
+    },
+    {
+     "name": "x",
+     "value": "mtd",
+     "enabled": true
+    }
+   ]
+  }
+ },
+ {
+  "name": "defaults and global",
+  "sent": [
+   [
+    "authorization",
+    "Bearer {{token}}"
+   ],
+   [
+    "t",
+    "1"
+   ]
+  ],
+  "defaults": [
+   {
+    "name": "Authorization",
+    "value": "Bearer d",
+    "enabled": true
+   },
+   {
+    "name": "t",
+    "value": "1",
+    "enabled": true
+   }
+  ],
+  "scopes": {
+   "global": [
+    {
+     "name": "authorization",
+     "value": "Bearer {{token}}",
+     "enabled": true
+    }
+   ]
+  }
+ },
+ {
+  "name": "several values replaced",
+  "sent": [
+   [
+    "m",
+    "s"
+   ]
+  ],
+  "scopes": {
+   "global": [
+    {
+     "name": "m",
+     "value": "1",
+     "enabled": true
+    },
+    {
+     "name": "m",
+     "value": "2",
+     "enabled": true
+    },
+    {
+     "name": "M",
+     "value": "3",
+     "enabled": true
+    }
+   ],
+   "svc:a.b.Svc": [
+    {
+     "name": "m",
+     "value": "s",
+     "enabled": true
+    }
+   ]
+  }
+ },
+ {
+  "name": "name of the first row, even if off",
+  "sent": [
+   [
+    "First",
+    "2"
+   ],
+   [
+    "First",
+    "3"
+   ]
+  ],
+  "scopes": {
+   "global": [
+    {
+     "name": "First",
+     "value": "1",
+     "enabled": false
+    },
+    {
+     "name": "first",
+     "value": "2",
+     "enabled": true
+    },
+    {
+     "name": "FIRST",
+     "value": "3",
+     "enabled": true
+    }
+   ]
+  }
+ },
+ {
+  "name": "off removes",
+  "sent": [],
+  "defaults": [
+   {
+    "name": "a",
+    "value": "d",
+    "enabled": true
+   }
+  ],
+  "scopes": {
+   "global": [
+    {
+     "name": "b",
+     "value": "g",
+     "enabled": true
+    }
+   ],
+   "pkg:a": [
+    {
+     "name": "A",
+     "value": "x",
+     "enabled": false
+    },
+    {
+     "name": "b",
+     "value": "",
+     "enabled": false
+    }
+   ]
+  }
+ },
+ {
+  "name": "added again moves to the end",
+  "sent": [
+   [
+    "b",
+    "2"
+   ],
+   [
+    "a",
+    "3"
+   ]
+  ],
+  "scopes": {
+   "global": [
+    {
+     "name": "a",
+     "value": "1",
+     "enabled": true
+    },
+    {
+     "name": "b",
+     "value": "2",
+     "enabled": true
+    }
+   ],
+   "pkg:a": [
+    {
+     "name": "a",
+     "value": "",
+     "enabled": false
+    }
+   ],
+   "mtd:a.b.Svc.M": [
+    {
+     "name": "a",
+     "value": "3",
+     "enabled": true
+    }
+   ]
+  }
+ },
+ {
+  "name": "blank names and trimming",
+  "sent": [
+   [
+    "n",
+    "  v "
+   ],
+   [
+    "e",
+    ""
+   ]
+  ],
+  "scopes": {
+   "global": [
+    {
+     "name": "  ",
+     "value": "zz",
+     "enabled": true
+    },
+    {
+     "name": "\ufeff n ",
+     "value": "  v ",
+     "enabled": true
+    },
+    {
+     "name": "e",
+     "value": "",
+     "enabled": true
+    }
+   ]
+  }
+ },
+ {
+  "name": "empty value replaces",
+  "sent": [
+   [
+    "a",
+    ""
+   ]
+  ],
+  "scopes": {
+   "global": [
+    {
+     "name": "a",
+     "value": "1",
+     "enabled": true
+    }
+   ],
+   "pkg:a": [
+    {
+     "name": "a",
+     "value": "",
+     "enabled": true
+    }
+   ]
+  }
+ },
+ {
+  "name": "skip",
+  "sent": [
+   [
+    "b",
+    "2"
+   ]
+  ],
+  "scopes": {
+   "global": [
+    {
+     "name": "a",
+     "value": "1",
+     "enabled": true
+    },
+    {
+     "name": "b",
+     "value": "2",
+     "enabled": true
+    }
+   ]
+  },
+  "skip": [
+   "a"
+  ]
+ },
+ {
+  "name": "skip, then set",
+  "sent": [
+   [
+    "a",
+    "req"
+   ]
+  ],
+  "scopes": {
+   "global": [
+    {
+     "name": "a",
+     "value": "1",
+     "enabled": true
+    }
+   ]
+  },
+  "skip": [
+   "a"
+  ],
+  "request": [
+   {
+    "name": "a",
+    "value": "req",
+    "enabled": true
+   }
+  ]
+ },
+ {
+  "name": "request row off",
+  "sent": [],
+  "scopes": {
+   "global": [
+    {
+     "name": "a",
+     "value": "1",
+     "enabled": true
+    }
+   ]
+  },
+  "request": [
+   {
+    "name": "A",
+    "value": "",
+    "enabled": false
+   }
+  ]
+ },
+ {
+  "name": "names with variables are not merged",
+  "sent": [
+   [
+    "x-key",
+    "1"
+   ],
+   [
+    "x-{{k}}",
+    "2"
+   ]
+  ],
+  "scopes": {
+   "global": [
+    {
+     "name": "x-key",
+     "value": "1",
+     "enabled": true
+    }
+   ]
+  },
+  "request": [
+   {
+    "name": "x-{{k}}",
+    "value": "2",
+    "enabled": true
+   }
+  ]
+ },
+ {
+  "name": "other scopes are not used",
+  "sent": [],
+  "scopes": {
+   "pkg:a.bc": [
+    {
+     "name": "a",
+     "value": "1",
+     "enabled": true
+    }
+   ],
+   "svc:a.b.Other": [
+    {
+     "name": "b",
+     "value": "1",
+     "enabled": true
+    }
+   ],
+   "pkg:b": [
+    {
+     "name": "c",
+     "value": "1",
+     "enabled": true
+    }
+   ]
+  }
+ }
+]

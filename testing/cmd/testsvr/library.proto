@@ -1,0 +1,298 @@
+syntax = "proto3";
+
+// A demo lending library with self-service lockers, for trying grpcui's
+// multi-step RPC flows: outcomes are oneofs to branch on, some calls fail with
+// status codes a flow can branch on, and mistakes in a form come back as field
+// paths.
+//
+// Readers order a card, add a passkey to it, and tap in at the desk with that
+// passkey. That gives a desk pass, which works for 90 seconds. With a pass they
+// put a book on hold. The book goes into a locker, which opens with a code.
+//
+// Everything is kept in memory until the server stops. The locker code is
+// "sent" by logging it, and also returned in the response trailer
+// x-demo-locker-code, so that a flow can read it.
+//
+// The input decides what happens, so every branch can be tried:
+//   - a nickname that starts with "late"  → a fine is due at the first tap-in
+//   - book "moss"                         → one copy: held at once
+//   - book "tide"                         → three copies: choose one
+//   - book "owl"                          → no copies: a waiting list
+//   - three wrong locker codes            → ABORTED, and the hold is gone
+//   - more than two books at once         → RESOURCE_EXHAUSTED
+package librarydemo;
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+
+service Library {
+  // Lists the books and how many copies are free. Needs no pass.
+  rpc ListBooks(ListBooksRequest) returns (ListBooksResponse);
+  // Makes a library card. ALREADY_EXISTS if the nickname is in use.
+  rpc OrderCard(OrderCardRequest) returns (OrderCardResponse);
+  // Returns the options to create a passkey for a card.
+  rpc StartAddKey(StartAddKeyRequest) returns (StartAddKeyResponse);
+  // Checks the new passkey and adds it to the card.
+  rpc FinishAddKey(FinishAddKeyRequest) returns (FinishAddKeyResponse);
+  // Returns the options to sign with a card's passkey. FAILED_PRECONDITION if
+  // the card has none.
+  rpc StartTapIn(StartTapInRequest) returns (StartTapInResponse);
+  // Checks the signature and gives a desk pass, unless a fine is due.
+  rpc FinishTapIn(FinishTapInRequest) returns (FinishTapInResponse);
+  // Pays the fine on a card.
+  rpc PayFine(PayFineRequest) returns (PayFineResponse);
+
+  // The methods below need the metadata "authorization: Bearer <desk_token>"
+  // and fail with UNAUTHENTICATED without a pass that still works.
+
+  // Puts a book on hold and sends the code of the locker it is in.
+  // ALREADY_EXISTS if the reader has the book already.
+  rpc PlaceHold(PlaceHoldRequest) returns (PlaceHoldResponse);
+  // Opens the locker and lends the book.
+  rpc OpenLocker(OpenLockerRequest) returns (OpenLockerResponse);
+  // Takes a book back.
+  rpc ReturnBook(ReturnBookRequest) returns (ReturnBookResponse);
+  // Lists the reader's holds and loans.
+  rpc MyShelf(MyShelfRequest) returns (MyShelfResponse);
+}
+
+enum Genre {
+  GENRE_UNSPECIFIED = 0;
+  NATURE = 1;
+  SEA_STORIES = 2;
+  MYSTERY = 3;
+}
+
+// What is wrong with a request.
+message Invalid {
+  repeated Problem problems = 1;
+}
+
+message Problem {
+  // Path of the request field, e.g. "nickname", "post_to.postcode",
+  // "favourites[1].genre".
+  string field = 1;
+  string message = 2;
+}
+
+// ----- books -----
+
+message ListBooksRequest {
+  // All genres if not set.
+  Genre genre = 1;
+}
+
+message ListBooksResponse {
+  repeated Book books = 1;
+}
+
+message Book {
+  string book_id = 1;
+  string title = 2;
+  Genre genre = 3;
+  int32 free_copies = 4;
+}
+
+// ----- cards and keys -----
+
+message OrderCardRequest {
+  // 3 to 20 letters, digits, ".", "_" or "-".
+  string nickname = 1;
+  string full_name = 2;
+  // Where the card goes.
+  oneof delivery {
+    Address post_to = 3;
+    // "Harbour", "Hill" or "Mill Lane".
+    string collect_at = 4;
+  }
+  // At most 3, each genre once.
+  repeated Favourite favourites = 5;
+}
+
+message Address {
+  string street = 1;
+  // 4 digits.
+  string postcode = 2;
+  string town = 3;
+}
+
+message Favourite {
+  Genre genre = 1;
+  // 1 to 10.
+  int32 books_a_month = 2;
+}
+
+message OrderCardResponse {
+  oneof outcome {
+    Card card = 1;
+    Invalid invalid = 2;
+  }
+}
+
+message Card {
+  string card_number = 1;
+  string nickname = 2;
+  string full_name = 3;
+  int32 key_count = 4;
+  int32 fine_cents = 5;
+}
+
+message StartAddKeyRequest {
+  string card_number = 1;
+  // What to call the key, at most 30 characters.
+  string label = 2;
+}
+
+message StartAddKeyResponse {
+  oneof outcome {
+    KeyPrompt prompt = 1;
+    Invalid invalid = 2;
+  }
+}
+
+message KeyPrompt {
+  // Pass this back to FinishAddKey. Works once, for 3 minutes.
+  string attempt = 1;
+  // The WebAuthn creation options, with binary values in base64url.
+  google.protobuf.Struct public_key = 2;
+}
+
+message FinishAddKeyRequest {
+  string attempt = 1;
+  // The credential as JSON (what PublicKeyCredential.toJSON() returns).
+  string credential = 2;
+}
+
+message FinishAddKeyResponse {
+  string label = 1;
+  int32 key_count = 2;
+}
+
+message StartTapInRequest {
+  // Empty lets the passkey say whose card it is.
+  string card_number = 1;
+}
+
+message StartTapInResponse {
+  // Pass this back to FinishTapIn. Works once, for 3 minutes.
+  string attempt = 1;
+  // The WebAuthn request options, with binary values in base64url.
+  google.protobuf.Struct public_key = 2;
+}
+
+message FinishTapInRequest {
+  string attempt = 1;
+  string credential = 2;
+}
+
+message FinishTapInResponse {
+  oneof outcome {
+    DeskPass pass = 1;
+    FineDue fine_due = 2;
+  }
+}
+
+message DeskPass {
+  string desk_token = 1;
+  google.protobuf.Timestamp valid_until = 2;
+}
+
+message FineDue {
+  string card_number = 1;
+  int32 cents = 2;
+  string note = 3;
+}
+
+message PayFineRequest {
+  string card_number = 1;
+}
+
+message PayFineResponse {
+  Receipt receipt = 1;
+}
+
+message Receipt {
+  int32 paid_cents = 1;
+}
+
+// ----- holds and loans -----
+
+message PlaceHoldRequest {
+  string book_id = 1;
+  // One of the copies of choose_copy.
+  string copy_id = 2;
+}
+
+message PlaceHoldResponse {
+  oneof outcome {
+    Hold hold = 1;
+    ChooseCopy choose_copy = 2;
+    Waiting waiting = 3;
+  }
+}
+
+message Hold {
+  string hold_id = 1;
+  string title = 2;
+  string branch = 3;
+  // The book leaves the locker after 20 minutes.
+  google.protobuf.Timestamp kept_until = 4;
+}
+
+message ChooseCopy {
+  repeated Copy copies = 1;
+}
+
+message Copy {
+  string copy_id = 1;
+  string branch = 2;
+  string condition = 3;
+}
+
+message Waiting {
+  int32 readers_before_you = 1;
+}
+
+message OpenLockerRequest {
+  string hold_id = 1;
+  // 4 letters or digits.
+  string locker_code = 2;
+}
+
+message OpenLockerResponse {
+  oneof outcome {
+    Loan loan = 1;
+    WrongCode wrong_code = 2;
+  }
+}
+
+message Loan {
+  string loan_id = 1;
+  string barcode = 2;
+  string title = 3;
+  google.protobuf.Timestamp due_back = 4;
+}
+
+message WrongCode {
+  int32 tries_left = 1;
+}
+
+message ReturnBookRequest {
+  oneof which {
+    string loan_id = 1;
+    // Printed on the copy.
+    string barcode = 2;
+  }
+}
+
+message ReturnBookResponse {
+  string title = 1;
+}
+
+message MyShelfRequest {}
+
+message MyShelfResponse {
+  Card card = 1;
+  repeated Hold holds = 2;
+  repeated Loan loans = 3;
+}

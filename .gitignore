@@ -1,0 +1,33 @@
+# IDE
+.fleet/
+.idea/
+.vscode/
+*.iml
+
+# Build
+dist/
+VERSION
+.tmp/
+*.test
+*.out
+
+# Local
+__*
+.env
+*.local.env
+local.env
+!example.local.env
+*.log
+token.txt
+
+# DB
+*.db
+*.db-shm
+*.db-wal
+
+# OS
+.DS_Store
+
+# AI
+**/.claude/worktrees/
+.claude/settings.local.json

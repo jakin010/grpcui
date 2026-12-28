@@ -1,0 +1,453 @@
+{
+ "envs": [
+  [
+   {
+    "name": "host",
+    "value": "g",
+    "enabled": true
+   },
+   {
+    "name": "token",
+    "value": "gtok",
+    "enabled": true
+   },
+   {
+    "name": "onlyg",
+    "value": "G",
+    "enabled": true
+   },
+   {
+    "name": "blank",
+    "value": "",
+    "enabled": true
+   },
+   {
+    "name": "obj",
+    "value": "{\"a\":1,\"b\":[true,\"{{token}}\"]}",
+    "enabled": true
+   },
+   {
+    "name": "arr",
+    "value": " \n[1,2]",
+    "enabled": true
+   },
+   {
+    "name": "badobj",
+    "value": "{nope",
+    "enabled": true
+   },
+   {
+    "name": "nbspobj",
+    "value": "\u00a0{\"a\":1}",
+    "enabled": true
+   },
+   {
+    "name": "five",
+    "value": "5",
+    "enabled": true
+   },
+   {
+    "name": "t",
+    "value": "true",
+    "enabled": true
+   },
+   {
+    "name": "null",
+    "value": "null",
+    "enabled": true
+   },
+   {
+    "name": "dollar",
+    "value": "$& $1 $$",
+    "enabled": true
+   },
+   {
+    "name": "nested",
+    "value": "{{token}}",
+    "enabled": true
+   },
+   {
+    "name": "dynin",
+    "value": "{{$uuid}}",
+    "enabled": true
+   },
+   {
+    "name": "k",
+    "value": "key",
+    "enabled": true
+   },
+   {
+    "name": "$uuid",
+    "value": "fixed",
+    "enabled": true
+   },
+   {
+    "name": "a.b-c",
+    "value": "dots",
+    "enabled": true
+   },
+   {
+    "name": "big",
+    "value": "{\"n\":12345678901234567890,\"f\":1.0}",
+    "enabled": true
+   },
+   {
+    "name": "dup",
+    "value": "{\"a\":1,\"a\":2}",
+    "enabled": true
+   }
+  ],
+  [
+   {
+    "name": "token",
+    "value": "devtok",
+    "enabled": true
+   },
+   {
+    "name": "onlyg",
+    "value": "DISABLED",
+    "enabled": false
+   },
+   {
+    "name": "host",
+    "value": "",
+    "enabled": true
+   }
+  ]
+ ],
+ "cases": [
+  {
+   "input": "{{token}}",
+   "output": "devtok",
+   "missing": []
+  },
+  {
+   "input": "{{ token }}",
+   "output": "devtok",
+   "missing": []
+  },
+  {
+   "input": "{{\n token\t}}",
+   "output": "devtok",
+   "missing": []
+  },
+  {
+   "input": "{{\u00a0token\ufeff}}",
+   "output": "devtok",
+   "missing": []
+  },
+  {
+   "input": "{{token\u2028}}",
+   "output": "devtok",
+   "missing": []
+  },
+  {
+   "input": "{{\u000btoken}}",
+   "output": "devtok",
+   "missing": []
+  },
+  {
+   "input": "{{token\u0085}}",
+   "output": "{{token\u0085}}",
+   "missing": [
+    "token\u0085"
+   ]
+  },
+  {
+   "input": "Bearer {{token}}",
+   "output": "Bearer devtok",
+   "missing": []
+  },
+  {
+   "input": " {{token}}",
+   "output": " devtok",
+   "missing": []
+  },
+  {
+   "input": "{{onlyg}}",
+   "output": "G",
+   "missing": []
+  },
+  {
+   "input": "{{host}}",
+   "output": "",
+   "missing": []
+  },
+  {
+   "input": "{{blank}}",
+   "output": "",
+   "missing": []
+  },
+  {
+   "input": "[{{blank}}]",
+   "output": "[]",
+   "missing": []
+  },
+  {
+   "input": "{{obj}}",
+   "output": {
+    "a": 1,
+    "b": [
+     true,
+     "{{token}}"
+    ]
+   },
+   "missing": []
+  },
+  {
+   "input": "x{{obj}}",
+   "output": "x{\"a\":1,\"b\":[true,\"{{token}}\"]}",
+   "missing": []
+  },
+  {
+   "input": "{{arr}}",
+   "output": [
+    1,
+    2
+   ],
+   "missing": []
+  },
+  {
+   "input": "{{badobj}}",
+   "output": "{nope",
+   "missing": []
+  },
+  {
+   "input": "{{nbspobj}}",
+   "output": "\u00a0{\"a\":1}",
+   "missing": []
+  },
+  {
+   "input": "{{five}}",
+   "output": "5",
+   "missing": []
+  },
+  {
+   "input": "{{t}}",
+   "output": "true",
+   "missing": []
+  },
+  {
+   "input": "{{null}}",
+   "output": "null",
+   "missing": []
+  },
+  {
+   "input": "{{undef}}",
+   "output": "{{undef}}",
+   "missing": [
+    "undef"
+   ]
+  },
+  {
+   "input": "a {{undef}} {{undef}} {{Token}}",
+   "output": "a {{undef}} {{undef}} {{Token}}",
+   "missing": [
+    "undef",
+    "Token"
+   ]
+  },
+  {
+   "input": "{{to ken}}",
+   "output": "{{to ken}}",
+   "missing": []
+  },
+  {
+   "input": "{{}}",
+   "output": "{{}}",
+   "missing": []
+  },
+  {
+   "input": "{{ }}",
+   "output": "{{ }}",
+   "missing": []
+  },
+  {
+   "input": "{{token}",
+   "output": "{{token}",
+   "missing": []
+  },
+  {
+   "input": "{{to{ken}}",
+   "output": "{{to{ken}}",
+   "missing": []
+  },
+  {
+   "input": "{token}",
+   "output": "{token}",
+   "missing": []
+  },
+  {
+   "input": "{{{token}}}",
+   "output": "{devtok}",
+   "missing": []
+  },
+  {
+   "input": "{{{{token}}}}",
+   "output": "{{devtok}}",
+   "missing": []
+  },
+  {
+   "input": "{{token}}{{token}}",
+   "output": "devtokdevtok",
+   "missing": []
+  },
+  {
+   "input": "x{{dollar}}",
+   "output": "x$& $1 $$",
+   "missing": []
+  },
+  {
+   "input": "{{nested}}",
+   "output": "{{token}}",
+   "missing": []
+  },
+  {
+   "input": "x{{nested}}",
+   "output": "x{{token}}",
+   "missing": []
+  },
+  {
+   "input": "{{dynin}}",
+   "output": "{{$uuid}}",
+   "missing": []
+  },
+  {
+   "input": "{{$uuid}}",
+   "output": "fixed",
+   "missing": []
+  },
+  {
+   "input": "{{$UUID}}",
+   "output": "{{$UUID}}",
+   "missing": [
+    "$UUID"
+   ]
+  },
+  {
+   "input": "{{$}}",
+   "output": "{{$}}",
+   "missing": [
+    "$"
+   ]
+  },
+  {
+   "input": "{{$constructor}}",
+   "output": "{{$constructor}}",
+   "missing": [
+    "$constructor"
+   ]
+  },
+  {
+   "input": "{{a.b-c}}",
+   "output": "dots",
+   "missing": []
+  },
+  {
+   "input": {
+    "{{k}}": "{{token}}"
+   },
+   "output": {
+    "key": "devtok"
+   },
+   "missing": []
+  },
+  {
+   "input": {
+    "{{k}}": 1,
+    "key": 2,
+    "z": 3
+   },
+   "output": {
+    "key": 2,
+    "z": 3
+   },
+   "missing": [],
+   "goError": true
+  },
+  {
+   "input": {
+    "{{obj}}": 1
+   },
+   "output": {
+    "{\"a\":1,\"b\":[true,\"{{token}}\"]}": 1
+   },
+   "missing": []
+  },
+  {
+   "input": {
+    "{{undef}}": "{{undef2}}"
+   },
+   "output": {
+    "{{undef}}": "{{undef2}}"
+   },
+   "missing": [
+    "undef",
+    "undef2"
+   ]
+  },
+  {
+   "input": [
+    "{{arr}}",
+    [
+     "{{five}}"
+    ]
+   ],
+   "output": [
+    [
+     1,
+     2
+    ],
+    [
+     "5"
+    ]
+   ],
+   "missing": []
+  },
+  {
+   "input": {
+    "p{{k}}": {
+     "in": [
+      "{{token}}"
+     ]
+    }
+   },
+   "output": {
+    "pkey": {
+     "in": [
+      "devtok"
+     ]
+    }
+   },
+   "missing": []
+  },
+  {
+   "input": "<&>",
+   "output": "<&>",
+   "missing": []
+  },
+  {
+   "input": 5,
+   "output": 5,
+   "missing": []
+  },
+  {
+   "input": true,
+   "output": true,
+   "missing": []
+  },
+  {
+   "input": null,
+   "output": null,
+   "missing": []
+  },
+  {
+   "input": "{{dup}}",
+   "output": {
+    "a": 2
+   },
+   "missing": [],
+   "goError": true
+  }
+ ]
+}

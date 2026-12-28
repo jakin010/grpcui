@@ -1,0 +1,591 @@
+package mcpserver
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/fullstorydev/grpcurl"
+	"github.com/jhump/protoreflect/desc"
+
+	"github.com/fullstorydev/grpcui"
+	"github.com/fullstorydev/grpcui/internal"
+	"github.com/fullstorydev/grpcui/internal/reqvars"
+	"github.com/fullstorydev/grpcui/standalone"
+	"github.com/fullstorydev/grpcui/storage"
+)
+
+const (
+	maxResponseBytes = 100_000
+
+	defaultMessages = 20
+	maxMessages     = 200
+
+	defaultTime       = 30 * time.Second
+	maxTime           = 120 * time.Second
+	defaultStreamTime = 10 * time.Second
+	maxStreamTime     = 60 * time.Second
+)
+
+// invokeArgs are the arguments of the invoke_method tool.
+type invokeArgs struct {
+	Method            string            `json:"method"`
+	Messages          []json.RawMessage `json:"messages"`
+	Headers           []grpcui.Header   `json:"headers"`
+	RemoveHeaders     []string          `json:"remove_headers"`
+	TimeoutSeconds    float64           `json:"timeout_seconds"`
+	MaxMessages       int               `json:"max_messages"`
+	ExpectEnvironment *string           `json:"expect_environment"`
+}
+
+// preparedCall is a call that only needs the user's permission. It never
+// changes: the user is shown what is in it, and that is what is sent, even if
+// variables, headers, the environment or the schema change meanwhile.
+type preparedCall struct {
+	client          string
+	environmentID   int64
+	environment     string // "" for none
+	service, method string
+	md              *desc.MethodDescriptor
+	inv             *grpcui.Invocation
+
+	template   []json.RawMessage // as the assistant wrote them
+	shown      []json.RawMessage // filled in, except for secrets
+	headers    []callHeader
+	ownHeaders []grpcui.Header // the ones the assistant wrote, as written
+	removed    []string        // headers it removed
+
+	uses       []string            // sorted
+	hide       []func()            // make the redactor know the headers' values
+	permission *storage.Permission // for this method and environment, or nil
+	limits     grpcui.InvocationLimits
+	limitsNote string
+}
+
+// callHeader is a header that is sent, for the user to see.
+type callHeader struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+	// From is a scope, "assistant" or "command line".
+	From string `json:"from"`
+	// Hidden headers have no Value here.
+	Hidden bool `json:"hidden,omitempty"`
+}
+
+// maxUses is how many places the user can be expected to look at.
+const maxUses = 100
+
+const (
+	fromAssistant   = "assistant"
+	fromCommandLine = "command line"
+)
+
+func (c *preparedCall) fullName() string { return c.service + "/" + c.method }
+
+// newUses returns those that the permission, if there is one, doesn't have.
+func (c *preparedCall) newUses() []string {
+	out := []string{}
+	for _, u := range c.uses {
+		if c.permission == nil || !slices.Contains(c.permission.Uses, u) {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// covered reports whether the user already allowed calls like this one.
+func (c *preparedCall) covered() bool {
+	return c.permission != nil && len(c.newUses()) == 0
+}
+
+// preparer turns arguments into calls.
+type preparer struct {
+	host   standalone.MCPHost
+	opts   Options
+	store  reader
+	redact *redactor
+}
+
+func newPreparer(host standalone.MCPHost, opts Options, store reader, r *redactor) *preparer {
+	if opts.BearerToken != "" {
+		r.addSecret(opts.BearerToken, hiddenLabel)
+	}
+	for _, h := range slices.Concat(host.InvokeOptions.ExtraMetadata, host.DefaultMetadata, opts.SecretHeaders) {
+		name, value := reqvars.ParseHeader(h)
+		addSensitiveHeader(r, name, value)
+	}
+	return &preparer{host: host, opts: opts, store: store, redact: r}
+}
+
+// addSensitiveHeader makes r hide the value of a header if its name suggests
+// that it is a credential. Values with variables are left alone: those hide
+// themselves.
+func addSensitiveHeader(r *redactor, name, value string) {
+	if !sensitive(name) || len(reqvars.Names(value)) > 0 {
+		return
+	}
+	label := "[hidden: " + strings.ToLower(strings.TrimSpace(name)) + "]"
+	r.addSecret(value, label)
+	scheme, rest := authScheme(name, value)
+	r.addSecret(rest, label)
+	if scheme == "basic" {
+		if b, err := base64.StdEncoding.DecodeString(rest); err == nil {
+			if _, password, ok := strings.Cut(string(b), ":"); ok {
+				r.addSecret(password, label)
+			}
+		}
+	}
+}
+
+// authScheme splits the value of a header such as "Bearer abc". In the
+// headers made for that, the first word is always the scheme.
+func authScheme(name, value string) (scheme, rest string) {
+	value = strings.TrimSpace(value)
+	name = strings.ToLower(strings.TrimSpace(name))
+	if s, rest, ok := strings.Cut(value, " "); ok {
+		s = strings.ToLower(s)
+		if s == "bearer" || s == "basic" || name == "authorization" || name == "proxy-authorization" {
+			return s, strings.TrimSpace(rest)
+		}
+	}
+	return "", value
+}
+
+// snapshot is a consistent view of the user's settings.
+type snapshot struct {
+	*storage.CallContext
+	secret map[string]bool // names of variables that are secret
+	scopes map[string][]reqvars.Row
+	// defaults are the headers of -default-header.
+	defaults []reqvars.Row
+}
+
+func (s *snapshot) environment() (id int64, name string) {
+	if s.Environment == nil {
+		return 0, ""
+	}
+	return s.Environment.ID, s.Environment.Name
+}
+
+func (s *snapshot) environmentLabel() string {
+	if _, name := s.environment(); name != "" {
+		return fmt.Sprintf("%q", name)
+	}
+	return "no environment"
+}
+
+// snapshot reads the user's settings and makes the redactor know every
+// secret in them. Every tool that returns data calls it first.
+func (p *preparer) snapshot(ctx context.Context) (*snapshot, error) {
+	cc, err := p.store.CallContext(ctx, p.host.ServerID)
+	if err != nil {
+		return nil, err
+	}
+	s := &snapshot{CallContext: cc, secret: map[string]bool{}, scopes: map[string][]reqvars.Row{}}
+	inHeader := func(name, value string) {
+		if sensitive(name) {
+			for _, n := range reqvars.Names(value) {
+				s.secret[n] = true
+			}
+		}
+	}
+	for _, h := range p.host.DefaultMetadata {
+		name, value := reqvars.ParseHeader(h)
+		s.defaults = append(s.defaults, reqvars.Row{Name: name, Value: value, Enabled: true})
+		inHeader(name, value)
+	}
+	for key, rows := range cc.Scopes {
+		for _, r := range rows {
+			s.scopes[key] = append(s.scopes[key], reqvars.Row(r))
+			inHeader(r.Name, r.Value)
+		}
+	}
+	for _, env := range cc.Environments {
+		for _, v := range env.Vars {
+			if v.Secret || sensitive(v.Name) {
+				s.secret[v.Name] = true
+			}
+		}
+	}
+
+	// the first label of a value is kept, so start with the variables in use
+	envs := []storage.Environment{cc.Globals}
+	if cc.Environment != nil {
+		envs = []storage.Environment{*cc.Environment, cc.Globals}
+	}
+	for _, env := range append(envs, cc.Environments...) {
+		for _, v := range env.Vars {
+			if s.secret[v.Name] {
+				p.redact.addSecret(v.Value, "{{"+v.Name+"}}")
+			}
+		}
+	}
+	for _, rows := range s.scopes {
+		for _, r := range rows {
+			addSensitiveHeader(p.redact, r.Name, r.Value)
+		}
+	}
+	return s, nil
+}
+
+func (s *snapshot) vars() reqvars.Vars {
+	named := func(env storage.Environment) []reqvars.NamedVar {
+		var out []reqvars.NamedVar
+		for _, v := range env.Vars {
+			out = append(out, reqvars.NamedVar{Name: v.Name, Value: v.Value, Enabled: v.Enabled, Secret: s.secret[v.Name]})
+		}
+		return out
+	}
+	if s.Environment == nil {
+		return reqvars.Merge(named(s.Globals))
+	}
+	return reqvars.Merge(named(s.Globals), named(*s.Environment))
+}
+
+func splitMethod(md *desc.MethodDescriptor) (service, method string) {
+	return md.GetService().GetFullyQualifiedName(), md.GetName()
+}
+
+// findMethod accepts "pkg.Service/Method" and "pkg.Service.Method".
+func (p *preparer) findMethod(name string) (*desc.MethodDescriptor, error) {
+	methods := p.host.Methods()
+	if len(methods) == 0 {
+		return nil, toolErrorf("no_schema", "grpcui hasn't loaded any methods yet. Try again later.")
+	}
+	want := strings.TrimPrefix(strings.TrimSpace(name), "/")
+	for _, md := range methods {
+		if s, m := splitMethod(md); want == s+"/"+m || want == s+"."+m {
+			return md, nil
+		}
+	}
+	msg := fmt.Sprintf("There is no method %s.", brief(name))
+	if near := closest(want, methods); len(near) > 0 {
+		msg += " Closest: " + strings.Join(near, ", ") + "."
+	}
+	return nil, &toolError{"unknown_method", msg + " Use list_methods."}
+}
+
+func closest(want string, methods []*desc.MethodDescriptor) []string {
+	want = strings.ToLower(want)
+	last := want[strings.LastIndexAny(want, "/.")+1:]
+	type match struct {
+		name string
+		dist int
+	}
+	var all []match
+	for _, md := range methods {
+		s, m := splitMethod(md)
+		if d := distance(last, strings.ToLower(m)); d <= max(2, len(m)/3) {
+			all = append(all, match{s + "/" + m, 100*d + distance(want, strings.ToLower(s+"/"+m))})
+		}
+	}
+	slices.SortStableFunc(all, func(a, b match) int { return a.dist - b.dist })
+	var out []string
+	for _, m := range all[:min(len(all), 3)] {
+		out = append(out, m.name)
+	}
+	return out
+}
+
+// distance is the number of edits between two names.
+func distance(a, b string) int {
+	a, b = a[:min(len(a), 200)], b[:min(len(b), 200)]
+	row := make([]int, len(b)+1)
+	for j := range row {
+		row[j] = j
+	}
+	for i := range len(a) {
+		diagonal := row[0]
+		row[0] = i + 1
+		for j := range len(b) {
+			d := diagonal
+			if a[i] != b[j] {
+				d = 1 + min(diagonal, row[j], row[j+1])
+			}
+			diagonal, row[j+1] = row[j+1], d
+		}
+	}
+	return row[len(b)]
+}
+
+// prepare checks a call and works out everything about it. The user isn't
+// asked about a call that can't be sent.
+func (p *preparer) prepare(ctx context.Context, client string, args invokeArgs) (*preparedCall, error) {
+	if state, reason := p.host.ServerState(); state == "down" {
+		return nil, toolErrorf("server_down", "The gRPC server %s can't be reached: %s. grpcui keeps checking; try again later.",
+			p.host.Target, p.redact.String(strings.TrimSuffix(reason, ".")))
+	}
+	md, err := p.findMethod(args.Method)
+	if err != nil {
+		return nil, err
+	}
+	s, err := p.snapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	call := &preparedCall{client: client, md: md, ownHeaders: args.Headers}
+	call.service, call.method = splitMethod(md)
+	call.environmentID, call.environment = s.environment()
+	if want := args.ExpectEnvironment; want != nil && *want != call.environment {
+		wanted := "none"
+		if *want != "" {
+			wanted = brief(*want)
+		}
+		return nil, toolErrorf("environment_mismatch", "The user has %s selected, not %s. Nothing was sent.", s.environmentLabel(), wanted)
+	}
+	vars := s.vars()
+	input := md.GetInputType().GetFullyQualifiedName()
+
+	var uses, missing []string
+	filledIn := false // whether an error could show a variable's value
+	secret := false   // whether a secret was filled in
+	addMissing := func(names []string) { missing = append(missing, names...) }
+	invalid := func(err error) error {
+		if secret {
+			return secretError{toolErrorf("invalid_request", "The request doesn't fit %s after filling in the variables. "+
+				"The details are hidden because they could contain a variable's value.", input)}
+		}
+		if filledIn {
+			return toolErrorf("invalid_request", "The request doesn't fit %s after filling in the variables. "+
+				"The details are hidden because they could contain a variable's value.", input)
+		}
+		return toolErrorf("invalid_request", "The request doesn't fit %s: %v", input, err)
+	}
+
+	// messages
+	var sent []json.RawMessage
+	var badMessage error
+	for _, raw := range args.Messages {
+		res, err := vars.JSON(raw)
+		filledIn = filledIn || len(res.Used) > 0
+		secret = secret || len(res.Secrets) > 0
+		addMissing(res.Missing)
+		if err != nil {
+			// it may be about a key that was filled in, but then there is
+			// no telling, so check whether there are variables at all
+			filledIn = filledIn || len(reqvars.Names(string(raw))) > 0 || !errors.Is(err, reqvars.ErrDuplicateKey)
+			badMessage = err
+			continue
+		}
+		for _, u := range res.Secrets {
+			uses = append(uses, "secret:"+u.Name+"@"+u.Place)
+		}
+		sent = append(sent, res.Sent)
+		call.shown = append(call.shown, res.Shown)
+		call.template = append(call.template, raw)
+	}
+
+	// headers
+	skip := map[string]bool{}
+	for _, name := range args.RemoveHeaders {
+		skip[reqvars.HeaderKey(name)] = true
+	}
+	for _, h := range reqvars.Resolve(reqvars.Chain(s.defaults, s.scopes, call.service, call.method)) {
+		if name := reqvars.HeaderKey(h.Name); skip[name] {
+			skip[name] = false // once is enough
+			call.removed = append(call.removed, name)
+			uses = append(uses, "skip:"+name)
+		}
+	}
+	own := make([]reqvars.Row, len(args.Headers))
+	for i, h := range args.Headers {
+		if reqvars.HeaderKey(h.Name) == "" {
+			return nil, toolErrorf("invalid_request", "A header has no name.")
+		}
+		own[i] = reqvars.Row{Name: h.Name, Value: h.Value, Enabled: true}
+		uses = append(uses, "header:"+reqvars.HeaderKey(h.Name))
+	}
+	layers := append(reqvars.Chain(s.defaults, s.scopes, call.service, call.method),
+		reqvars.Skip(call.removed), reqvars.Layer{Source: fromAssistant, Rows: own})
+	// gRPC ignores these, so the user shouldn't see them as sent
+	resolved := slices.DeleteFunc(reqvars.Resolve(layers), func(h reqvars.Header) bool {
+		return h.Source != fromAssistant && grpcui.ReservedHeader(h.Name)
+	})
+	var sentHeaders []grpcui.Header
+	var shownHeaders []callHeader
+	for _, h := range resolved {
+		name, value := vars.Text(h.Name), vars.Text(h.Value)
+		addMissing(name.Missing)
+		addMissing(value.Missing)
+		if h.Source == fromAssistant {
+			filledIn = filledIn || len(name.Used) > 0 || len(value.Used) > 0
+			secret = secret || len(name.Secrets) > 0 || len(value.Secrets) > 0
+			for _, n := range name.Secrets {
+				uses = append(uses, "secret:"+n+"@header:{name}")
+			}
+			for _, n := range value.Secrets {
+				uses = append(uses, "secret:"+n+"@header:"+reqvars.HeaderKey(h.Name))
+			}
+		}
+		sentHeaders = append(sentHeaders, grpcui.Header{Name: name.Sent, Value: value.Sent})
+		show := callHeader{Name: strings.ToLower(name.Shown), Value: value.Shown, From: h.Source}
+		if h.Source != fromAssistant && len(value.Secrets) == 0 && (sensitive(name.Sent) || p.redact.String(value.Sent) != value.Sent) {
+			show.Value, show.Hidden = "", true
+		}
+		shownHeaders = append(shownHeaders, show)
+		if h.Source != fromAssistant || len(value.Secrets) > 0 {
+			// the assistant knows the other values it wrote
+			call.hide = append(call.hide, func() { p.hideHeader(name.Sent, h.Value, value.Sent, len(value.Secrets) > 0) })
+		}
+	}
+	// Errors that don't depend on values come first.
+	if len(missing) > 0 {
+		slices.Sort(missing)
+		missing = slices.Compact(missing)
+		more := len(missing) - 10
+		missing = missing[:min(len(missing), 10)]
+		for i, n := range missing {
+			missing[i] = "{{" + n[:min(len(n), 200)] + "}}"
+		}
+		verb, where := "isn't", "Globals"
+		if len(missing) > 1 {
+			verb = "aren't"
+		}
+		if call.environment != "" {
+			where = fmt.Sprintf("%q or Globals", call.environment)
+		}
+		names := strings.Join(missing, ", ")
+		if more > 0 {
+			names += fmt.Sprintf(" and %d more", more)
+		}
+		return nil, toolErrorf("unknown_variable", "%s %s defined in %s. Use list_methods to see the variables, or ask the user to add what is missing.",
+			names, verb, where)
+	}
+	slices.Sort(uses)
+	call.uses = slices.Compact(uses)
+	if len(call.uses) > maxUses {
+		return nil, toolErrorf("invalid_request", "The request uses secrets and headers in %d places. At most %d are allowed.", len(call.uses), maxUses)
+	}
+	call.inv, err = grpcui.NewInvocation(md, sent, sentHeaders, p.host.InvokeOptions)
+	if he := (*grpcui.HeaderError)(nil); errors.As(err, &he) {
+		h := resolved[he.Index]
+		if h.Source != fromAssistant {
+			return nil, toolErrorf("invalid_request", "The header %q (from %s) %s.", p.redact.String(h.Name), h.Source, he.Problem)
+		}
+		e := toolErrorf("invalid_request", "The header %s %s.", brief(h.Name), he.Problem)
+		if len(vars.Text(h.Name).Secrets) > 0 || len(vars.Text(h.Value).Secrets) > 0 {
+			return nil, secretError{e}
+		}
+		return nil, e
+	} else if badMessage != nil {
+		return nil, invalid(badMessage)
+	} else if err != nil {
+		return nil, invalid(err)
+	}
+	if call.headers, err = p.headersToShow(call.inv, sentHeaders, shownHeaders); err != nil {
+		return nil, err
+	}
+
+	for _, perm := range s.Permissions {
+		if perm.Service == call.service && perm.Method == call.method {
+			call.permission = &perm
+		}
+	}
+	p.setLimits(call, args)
+	return call, nil
+}
+
+// hideHeader makes the redactor know the whole value of a header that holds a
+// secret, for when a part of it is written in the header itself, and for
+// "-bin" headers, whose value is decoded before it is sent.
+func (p *preparer) hideHeader(name, template, sent string, hasSecret bool) {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if !hasSecret && !sensitive(name) {
+		return
+	}
+	label := "[hidden: " + name + "]"
+	if strings.HasSuffix(name, "-bin") {
+		for _, v := range grpcurl.MetadataFromHeaders([]string{name + ": " + sent})[name] {
+			p.redact.addSecret(v, label)
+		}
+	}
+	if !sensitive(name) {
+		return
+	}
+	addSensitiveHeader(p.redact, name, template)
+	if _, rest := authScheme(name, template); !hasSecret || !isOneVariable(rest) {
+		_, rest := authScheme(name, sent)
+		p.redact.addSecret(rest, label)
+	}
+}
+
+func isOneVariable(s string) bool {
+	return strings.HasPrefix(s, "{{") && strings.Index(s, "}}") == len(s)-2
+}
+
+// headersToShow describes the metadata that will be sent. It starts from the
+// final metadata, so that nothing is sent without being listed.
+func (p *preparer) headersToShow(inv *grpcui.Invocation, sent []grpcui.Header, shown []callHeader) ([]callHeader, error) {
+	md := inv.Metadata()
+	fromCLI := map[string]bool{}
+	for _, h := range p.host.InvokeOptions.ExtraMetadata {
+		name, _ := reqvars.ParseHeader(h)
+		fromCLI[strings.ToLower(name)] = true
+	}
+	out := []callHeader{}
+	count := map[string]int{}
+	for i, h := range sent {
+		if name := strings.ToLower(h.Name); !fromCLI[name] {
+			out = append(out, shown[i])
+			count[name]++
+		}
+	}
+	names := make([]string, 0, len(md))
+	for name := range md {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		if fromCLI[name] {
+			out = append(out, callHeader{Name: name, From: fromCommandLine, Hidden: true})
+			count[name] = len(md[name])
+		}
+		if count[name] != len(md[name]) {
+			internal.LogErrorf("the assistant's call has %d %q headers, but only %d are known", len(md[name]), name, count[name])
+			return nil, errors.New("a header can't be shown to the user")
+		}
+	}
+	return out, nil
+}
+
+func (p *preparer) setLimits(call *preparedCall, args invokeArgs) {
+	def, most := defaultTime, maxTime
+	if call.md.IsServerStreaming() {
+		def, most = defaultStreamTime, maxStreamTime
+	}
+	if m := p.opts.MaxCallTime; m > 0 {
+		def, most = min(def, m), min(most, m)
+	}
+	var notes []string
+	call.limits = grpcui.InvocationLimits{Duration: def, Messages: defaultMessages, Bytes: maxResponseBytes}
+	if t := args.TimeoutSeconds; t > most.Seconds() {
+		call.limits.Duration = most
+		notes = append(notes, fmt.Sprintf("timeout_seconds was lowered to %g.", most.Seconds()))
+	} else if t > 0 {
+		// 0 would mean no limit
+		call.limits.Duration = max(time.Duration(t*float64(time.Second)), time.Millisecond)
+	}
+	if n := args.MaxMessages; n > maxMessages {
+		call.limits.Messages = maxMessages
+		notes = append(notes, fmt.Sprintf("max_messages was lowered to %d.", maxMessages))
+	} else if n > 0 {
+		call.limits.Messages = n
+	}
+	call.limitsNote = strings.Join(notes, " ")
+}
+
+// indent formats JSON for reading. It keeps the order of keys and the way
+// numbers are written.
+func indent(raw json.RawMessage) string {
+	var b bytes.Buffer
+	if err := json.Indent(&b, raw, "", "  "); err != nil {
+		return string(raw)
+	}
+	return b.String()
+}
