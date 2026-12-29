@@ -37,6 +37,10 @@ type redactor struct {
 	patterns []secretPattern
 	short    []secretPattern // looked for in what encoded text decodes to
 	seen     map[string]bool // text of patterns
+	// library is for the user's flows and saved requests. It doesn't know
+	// values that are only hidden because they come from an answer: those can
+	// be anything, such as 1, and hiding them would garble the rest.
+	library *redactor
 }
 
 type secretPattern struct {
@@ -47,12 +51,27 @@ type secretPattern struct {
 }
 
 func newRedactor() *redactor {
+	r := newPlainRedactor()
+	r.library = newPlainRedactor()
+	return r
+}
+
+func newPlainRedactor() *redactor {
 	return &redactor{whole: map[string]string{}, known: map[string]bool{}, seen: map[string]bool{}}
 }
 
 // addSecret adds a secret and the forms that grpcui makes of it when it is
 // put in a request.
 func (r *redactor) addSecret(value, label string) {
+	if r.library != nil {
+		r.library.addSecret(value, label)
+	}
+	r.addAnswer(value, label)
+}
+
+// addAnswer is addSecret for a value that isn't known to be a credential, but
+// that the user didn't let the assistant see. library doesn't get it.
+func (r *redactor) addAnswer(value, label string) {
 	r.mu.RLock()
 	known := r.known[value]
 	r.mu.RUnlock()

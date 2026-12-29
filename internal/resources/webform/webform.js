@@ -11253,15 +11253,16 @@ window.initGRPCForm = function(cfg) {
         const strong = t => h("strong", {text: showHidden(t)});
         const mono = t => h("code", {class: "mono", text: showHidden(t)});
         const [kind, rest] = [use.slice(0, use.indexOf(":")), use.slice(use.indexOf(":") + 1)];
-        if (kind === "secret") {
+        if (kind === "secret" || kind === "own-secret") {
+            const puts = kind === "secret" ? "Puts the secret " : "Puts its own secret ";
             const at = rest.indexOf("@");
             const place = rest.slice(at + 1);
             const where = place.slice(place.indexOf(":") + 1);
             if (place.startsWith("header:")) {
-                return where === "{name}" ? ["Puts the secret ", strong(rest.slice(0, at)), " in the name of a header"]
-                    : ["Puts the secret ", strong(rest.slice(0, at)), " in the header ", mono(where)];
+                return where === "{name}" ? [puts, strong(rest.slice(0, at)), " in the name of a header"]
+                    : [puts, strong(rest.slice(0, at)), " in the header ", mono(where)];
             }
-            return ["Puts the secret ", strong(rest.slice(0, at))].concat(where ? [" in the field ", mono(where)] : [" in the message"]);
+            return [puts, strong(rest.slice(0, at))].concat(where ? [" in the field ", mono(where)] : [" in the message"]);
         }
         if (kind === "header") {
             return ["Sets the header ", mono(rest)];

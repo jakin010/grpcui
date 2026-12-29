@@ -35,7 +35,8 @@ sent, also if you change a variable or a header in the meantime.
 - Secret variables are shown as `{{name}}`, and the card says which secrets go where.
 - Headers of yours that may hold a credential are shown as *Hidden*.
 - Secret variables from an [environment of the assistant](#environments-of-the-assistant) are
-  listed with their values, since the assistant chose them. Open one to see it.
+  listed with their values, since the assistant chose them. Open one to see it. The card calls
+  them *its own secret*; allowing one never allows a secret of yours with the same name.
 - Characters that don't show, or that change the direction of text, are written as `\u202E`.
 
 | Button | Effect |

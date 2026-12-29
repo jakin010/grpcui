@@ -282,9 +282,22 @@ func (p *preparer) newSnapshot(cc *storage.CallContext) *snapshot {
 				s.own = append(s.own, reqvars.Row(r))
 			}
 		}
+	}
+	for _, env := range cc.Environments {
 		for _, v := range env.Vars {
-			if v.Secret || sensitive(v.Name) {
+			if sensitive(v.Name) {
 				s.secret[v.Name] = true
+			}
+		}
+	}
+	credentials := maps.Clone(s.secret) // by their names or use
+	for _, env := range cc.Environments {
+		for _, v := range env.Vars {
+			if v.Secret {
+				s.secret[v.Name] = true
+				if env.Source != storage.SourceAssistant {
+					credentials[v.Name] = true
+				}
 			}
 		}
 	}
@@ -296,8 +309,13 @@ func (p *preparer) newSnapshot(cc *storage.CallContext) *snapshot {
 	}
 	for _, env := range append(envs, cc.Environments...) {
 		for _, v := range env.Vars {
-			if s.secret[v.Name] {
-				p.redact.addSecret(v.Value, "{{"+v.Name+"}}")
+			switch label := "{{" + v.Name + "}}"; {
+			case !s.secret[v.Name]:
+			case env.Source == storage.SourceAssistant && !credentials[v.Name]:
+				// it may only be secret because values were hidden
+				p.redact.addAnswer(v.Value, label)
+			default:
+				p.redact.addSecret(v.Value, label)
 			}
 		}
 	}
@@ -338,6 +356,16 @@ func (s *snapshot) ownVars() map[string]variableView {
 		}
 	}
 	return out
+}
+
+// secretUse is the use of a secret variable in a place. A secret of the
+// assistant is another use than one of the user with the same name: it can be
+// removed without asking, and then the user's is sent.
+func secretUse(ownVars map[string]variableView, name, place string) string {
+	if _, ok := ownVars[name]; ok {
+		return "own-secret:" + name + "@" + place
+	}
+	return "secret:" + name + "@" + place
 }
 
 func splitMethod(md *desc.MethodDescriptor) (service, method string) {
@@ -500,7 +528,7 @@ func (p *preparer) build(s *snapshot, call *preparedCall, args invokeArgs) error
 			continue
 		}
 		for _, u := range res.Secrets {
-			uses = append(uses, "secret:"+u.Name+"@"+u.Place)
+			uses = append(uses, secretUse(ownVars, u.Name, u.Place))
 			showOwn(u.Name)
 		}
 		sent = append(sent, res.Sent)
@@ -546,17 +574,17 @@ func (p *preparer) build(s *snapshot, call *preparedCall, args invokeArgs) error
 			filledIn = filledIn || len(name.Used) > 0 || len(value.Used) > 0
 			secret = secret || len(name.Secrets) > 0 || len(value.Secrets) > 0
 			for _, n := range name.Secrets {
-				uses = append(uses, "secret:"+n+"@header:{name}")
+				uses = append(uses, secretUse(ownVars, n, "header:{name}"))
 			}
 			for _, n := range value.Secrets {
-				uses = append(uses, "secret:"+n+"@header:"+reqvars.HeaderKey(h.Name))
+				uses = append(uses, secretUse(ownVars, n, "header:"+reqvars.HeaderKey(h.Name)))
 			}
 		}
 		for _, n := range slices.Concat(name.Secrets, value.Secrets) {
 			showOwn(n)
 		}
 		if h.Source != fromAssistant && call.flow == "" {
-			uses = append(uses, s.inheritedUses(h, vars, ownVars)...)
+			uses = append(uses, inheritedUses(h, vars, ownVars, nil)...)
 		}
 		sentHeaders = append(sentHeaders, grpcui.Header{Name: name.Sent, Value: value.Sent})
 		show := callHeader{Name: strings.ToLower(name.Shown), Value: value.Shown, From: h.Source}
@@ -632,15 +660,19 @@ func (p *preparer) build(s *snapshot, call *preparedCall, args invokeArgs) error
 
 // inheritedUses returns the uses to ask about for a header that isn't in the
 // request, but which the assistant can still change: one of its environment,
-// or one of the user with a variable that its environment defines.
-func (s *snapshot) inheritedUses(h reqvars.Header, vars reqvars.Vars, ownVars map[string]variableView) []string {
+// or one of the user with a variable that its environment defines or that the
+// flow sets.
+func inheritedUses(h reqvars.Header, vars reqvars.Vars, ownVars map[string]variableView, setByFlow map[string]bool) []string {
 	key := reqvars.HeaderKey(h.Name)
-	isOwn := func(n string) bool { _, ok := ownVars[n]; return ok }
+	isOwn := func(n string) bool { _, ok := ownVars[n]; return ok || setByFlow[n] }
 	switch {
 	case h.Source == fromEnvironment:
 		uses := []string{"header:" + key}
+		for _, n := range vars.Text(h.Name).Secrets {
+			uses = append(uses, secretUse(ownVars, n, "header:{name}"))
+		}
 		for _, n := range vars.Text(h.Value).Secrets {
-			uses = append(uses, "secret:"+n+"@header:"+key)
+			uses = append(uses, secretUse(ownVars, n, "header:"+key))
 		}
 		return uses
 	case slices.ContainsFunc(reqvars.Names(h.Name+" "+h.Value), isOwn):

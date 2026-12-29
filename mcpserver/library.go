@@ -415,7 +415,7 @@ func (t *tools) exportFlows(ctx context.Context, _ *mcp.CallToolRequest, args ex
 		if size += len(b); size > maxResponseBytes {
 			return toolErrorf("too_large", "The flows are larger than %d KB together. Ask for fewer of them by name.", maxResponseBytes/1000)
 		}
-		clean := t.redact.JSON(b)
+		clean := t.redact.library.JSON(b)
 		if string(clean) != string(b) && !slices.Contains(hidden, f.name) {
 			hidden = append(hidden, f.name)
 		}
@@ -441,6 +441,11 @@ func (t *tools) exportFlows(ctx context.Context, _ *mcp.CallToolRequest, args ex
 		}
 	}
 	out := map[string]any{"data": map[string]any{"grpcui": 1, "passkeyFlows": pks, "rpcFlows": rpcs}}
+	for _, names := range [][]string{unreadable, hidden} {
+		for i, n := range names {
+			names[i] = t.redact.library.String(n)
+		}
+	}
 	if len(unreadable) > 0 {
 		out["unreadable"] = unreadable
 	}
@@ -603,11 +608,13 @@ func (t *tools) listSaved(ctx context.Context, _ *mcp.CallToolRequest, args list
 	if limit <= 0 {
 		limit = 50
 	}
+	red := t.redact.library
 	out := []savedRequestView{}
 	total, size := 0, 0
 	for _, it := range items {
 		if want != "" && want != it.Service+"/"+it.Method && want != it.Service+"."+it.Method ||
-			!strings.Contains(strings.ToLower(it.Name+"\n"+it.Description), query) {
+			// search what is shown, or a secret could be guessed bit by bit
+			!strings.Contains(strings.ToLower(red.String(it.Name)+"\n"+red.String(it.Description)), query) {
 			continue
 		}
 		total++
@@ -623,13 +630,13 @@ func (t *tools) listSaved(ctx context.Context, _ *mcp.CallToolRequest, args list
 			continue
 		}
 		md, _ := t.prepare.findMethod(it.Service + "/" + it.Method)
-		v := savedRequestView{Name: t.redact.String(it.Name), Description: t.redact.String(it.Description), Method: it.Service + "/" + it.Method,
-			Messages: t.redact.messages(asMessages(md, hideFieldsJSON(r.Data))), Timeout: r.Timeout}
+		v := savedRequestView{Name: red.String(it.Name), Description: red.String(it.Description), Method: it.Service + "/" + it.Method,
+			Messages: red.messages(asMessages(md, hideFieldsJSON(r.Data))), Timeout: r.Timeout}
 		for _, h := range r.Metadata {
 			if t.hidesHeader(h.Name, h.Value) {
 				h.Value = hiddenLabel
 			}
-			v.Headers = append(v.Headers, grpcui.Header{Name: t.redact.String(h.Name), Value: t.redact.String(h.Value)})
+			v.Headers = append(v.Headers, grpcui.Header{Name: red.String(h.Name), Value: red.String(h.Value)})
 		}
 		out = append(out, v)
 	}

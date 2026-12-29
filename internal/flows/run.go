@@ -815,7 +815,7 @@ func choices(c *Choices, vars reqvars.Vars) (items []json.RawMessage, secret boo
 		if list = json.RawMessage(s); !json.Valid(list) {
 			e := plain("The list to choose from isn't JSON.")
 			if len(res.Secrets) == 0 {
-				e.Text = "The list to choose from isn't JSON: " + string([]rune(s)[:min(len([]rune(s)), 80)])
+				e.Text = "The list to choose from isn't JSON: " + s // the host cuts it, after hiding secrets
 			}
 			return bad(e)
 		}

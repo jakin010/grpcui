@@ -362,3 +362,144 @@ func TestSaveRequestNames(t *testing.T) {
 	e.answer(ask.ID, "once", false)
 	e.finish(c).has(t, `"stored_name":"Get user (2)"`)
 }
+
+// Allowing a value of the assistant doesn't allow the user's secret of the
+// same name, which is sent once the assistant removes its own.
+func TestRemovedVariableAsksAgain(t *testing.T) {
+	for _, secret := range []string{"true", "false"} {
+		e, cs := secretEnv(t, Options{}, "x")
+		ctx := context.Background()
+		call(ctx, cs, "set_variable", `{"environment":"m","name":"apiKey","value":"harmless","secret":`+secret+`}`)
+		e.addFlow("f", `{"steps":[{"type":"rpc","service":"t.S","method":"Get","request":{"data":{"id":"{{apiKey}}"}}}]}`)
+		get := func() <-chan result {
+			return start(cs, `{"method":"t.S/Get","environment":"m","messages":[{"id":"{{apiKey}}"}]}`)
+		}
+		run := func() <-chan result { return startTool(cs, "run_flow", `{"flow":"f","environment":"m"}`) }
+		for _, f := range []func() <-chan result{get, run} {
+			c := f()
+			e.answer(e.waiting(1)[0].ID, "always", true)
+			e.finish(c)
+			e.finish(f()) // no card
+		}
+		call(ctx, cs, "remove_variable", `{"environment":"m","name":"apiKey"}`)
+		for _, f := range []func() <-chan result{get, run} {
+			c := f()
+			e.answer(e.waiting(1)[0].ID, "deny", false)
+			e.finish(c)
+		}
+		if s := fmt.Sprint(e.got()); strings.Contains(s, theSecret) {
+			t.Error("the user's secret was sent")
+		}
+	}
+}
+
+func TestFlowCardShowsHeadersOfOthers(t *testing.T) {
+	e, cs := secretEnv(t, Options{}, "x")
+	e.globals(vr{"name": "apiKey", "value": theSecret, "secret": true}, vr{"name": "tenant", "value": "test"}, vr{"name": "rid", "value": "0"})
+	e.scope("global", vr{"name": "x-tenant", "value": "{{tenant}}", "enabled": true}, vr{"name": "x-request-id", "value": "{{rid}}", "enabled": true})
+	step := `"type":"rpc","service":"t.S","method":"Other"`
+	run := func(flow, environment, decision string) *flowView {
+		t.Helper()
+		c := startTool(cs, "run_flow", `{"flow":"`+flow+`"`+environment+`}`)
+		ask := e.waiting(1)[0]
+		e.answer(ask.ID, decision, true)
+		e.finish(c)
+		return ask.Flow
+	}
+	const inM = `,"environment":"m"`
+	has := func(v *flowView, uses ...string) {
+		t.Helper()
+		for _, u := range uses {
+			if s := flowUses(v); !strings.Contains(s, u) {
+				t.Errorf("%s: %s isn't in %s", v.Name, u, s)
+			}
+		}
+	}
+	// a header that another flow saved is sent until this one sets it
+	e.addFlow("two", `{"steps":[{`+step+`,"extract":[{"var":"t2","path":"text","header":"x-dbg"}]}]}`)
+	e.addFlow("one", `{"steps":[{`+step+`,"extract":[{"var":"t","path":"text","saveTo":"env","header":"x-dbg","prefix":"{{apiKey}} "}]}]}`)
+	run("two", inM, "always")
+	run("one", inM, "once")
+	has(run("two", inM, "deny"), "secret:apiKey@header:x-dbg") // asks again
+
+	// secrets in names of headers, also once they are saved
+	e.addFlow("name", `{"steps":[{`+step+`,"extract":[{"var":"t3","path":"text","saveTo":"env","header":"x-{{apiKey}}"}]}]}`)
+	has(run("name", inM, "once"), "secret:apiKey@header:{name}")
+	c := start(cs, `{"method":"t.S/Get","environment":"m"}`)
+	ask := e.waiting(1)[0]
+	if !slices.Contains(ask.NewUses, "secret:apiKey@header:{name}") {
+		t.Error(ask.NewUses)
+	}
+	e.answer(ask.ID, "deny", false)
+	e.finish(c)
+
+	// the user's header with a variable that the flow sets, before or after
+	call(context.Background(), cs, "set_variable", `{"environment":"n","name":"tenant","value":"prod"}`)
+	e.addFlow("tenant", `{"steps":[{`+step+`,"extract":[{"var":"tenant","path":"text"}]}]}`)
+	v := run("tenant", `,"environment":"n"`, "deny")
+	has(v, "header:x-tenant")
+	if len(v.Variables) != 1 || v.Variables[0].Value != "prod" {
+		t.Errorf("%+v", v.Variables)
+	}
+	has(run("tenant", "", "deny"), "header:x-tenant")
+
+	// a generated one doesn't make the second run ask
+	e.addFlow("rid", `{"generate":[{"var":"rid","value":"{{$uuid}}","saveTo":"env"}],"steps":[{`+step+`}]}`)
+	has(run("rid", `,"environment":"o"`, "always"), "header:x-request-id")
+	if r := call(context.Background(), cs, "run_flow", `{"flow":"rid","environment":"o"}`); r.status() != "success" {
+		t.Error(r.text)
+	}
+}
+
+func TestResultPathOnCard(t *testing.T) {
+	e, cs := secretEnv(t, Options{}, "x")
+	e.addPasskeyFlow("p", "register", `{"begin":{"service":"t.S","method":"Get"},"finish":{"service":"t.S","method":"Other"},
+		"map":{"challenge":{"from":"response","path":"raw"}},"result":{"byNum.{{apiKey}}":{"from":"credential","key":"id"}}}`)
+	c := startTool(cs, "run_flow", `{"flow":"p"}`)
+	ask := e.waiting(1)[0]
+	if s := flowUses(ask.Flow); !strings.Contains(s, "secret:apiKey@body:byNum.{{apiKey}}") {
+		t.Error(s)
+	}
+	e.answer(ask.ID, "deny", false)
+	e.finish(c)
+}
+
+// Hidden text can't be searched for.
+func TestSearchDoesntLeak(t *testing.T) {
+	e, cs := secretEnv(t, Options{}, "x")
+	e.must("POST", "/api/saved", vr{"name": "r", "description": "use " + theSecret, "service": "t.S", "method": "Get", "request": vr{"data": vr{}}})
+	ctx := context.Background()
+	call(ctx, cs, "list_saved", `{"query":"use super"}`).has(t, `"total":0`)
+	call(ctx, cs, "list_saved", `{"query":"use {{api"}`).has(t, `"total":1`)
+	e.addFlow("for "+theSecret, `{"generate":[{"var":"password","value":"p"}],"steps":[{"type":"rpc","service":"t.S","method":"Get"}]}`)
+	e.addFlow("odd "+theSecret, `{"steps":[{"type":"rpc","service":"t.S","method":"Get","request":{"timeout_secs":"5"}}]}`)
+	call(ctx, cs, "export_flows", `{}`).hasNot(t, theSecret)
+}
+
+// An error is only cut after secrets in it are hidden.
+func TestLongErrorIsRedacted(t *testing.T) {
+	e, cs := secretEnv(t, Options{AllowAll: true}, strings.Repeat(".", 61)+theSecret)
+	e.addFlow("f", `{"steps":[{"type":"rpc","service":"t.S","method":"Get","extract":[{"var":"v","path":"text"}]},{"type":"input","var":"x","choices":{"from":"v"}}]}`)
+	r := call(context.Background(), cs, "run_flow", `{"flow":"f"}`)
+	r.has(t, "isn't JSON: ...")
+	r.hasNot(t, "super-secret")
+}
+
+// A small value that was hidden doesn't garble the user's flows.
+func TestHiddenNumberDoesntGarble(t *testing.T) {
+	e, cs := secretEnv(t, Options{}, "1")
+	e.addFlow("b", `{"steps":[{"type":"rpc","service":"t.S","method":"Other","extract":[{"var":"count","path":"text","saveTo":"env"}]}]}`)
+	e.addFlow("c", `{"steps":[{"type":"rpc","service":"t.S","method":"Get","request":{"data":{"id":"1"},"timeout_secs":1}}]}`)
+	c := startTool(cs, "run_flow", `{"flow":"b","environment":"m"}`)
+	e.answer(e.waiting(1)[0].ID, "once", false)
+	e.finish(c)
+	ctx := context.Background()
+	call(ctx, cs, "list_flows", `{}`).has(t, `"id":1`, `"step_count":1`)
+	r := call(ctx, cs, "export_flows", `{}`)
+	r.has(t, `"timeout_secs":1`, `"id":"1"`)
+	r.hasNot(t, "incomplete")
+	// but an answer still doesn't show it
+	c = start(cs, `{"method":"t.S/Get","environment":"m","messages":[{"id":"{{count}}"}]}`)
+	e.answer(e.waiting(1)[0].ID, "once", true)
+	e.finish(c).has(t, "{{count}}")
+}
