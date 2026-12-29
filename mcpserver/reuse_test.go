@@ -61,7 +61,13 @@ func TestMixedHeaderIsHidden(t *testing.T) {
 	e.scope("global", vr{"name": "cookie", "value": "session=literal-998877; csrf={{apiKey}}", "enabled": true})
 	ctx := context.Background()
 	call(ctx, cs, "invoke_method", `{"method":"t.S/Get"}`).hasNot(t, "literal-998877", theSecret)
-	// also with a variable of the assistant in it
+}
+
+// Also if the assistant has a variable that the header uses.
+func TestMixedHeaderWithOwnVariable(t *testing.T) {
+	e, cs := secretEnv(t, Options{AllowAll: true}, "")
+	e.replies(nil)
+	ctx := context.Background()
 	e.scope("global", vr{"name": "cookie", "value": "session=literal-998877; csrf={{apiKey}}; t={{tenant}}", "enabled": true})
 	call(ctx, cs, "set_variable", `{"environment":"m","name":"tenant","value":"zz"}`)
 	call(ctx, cs, "invoke_method", `{"method":"t.S/Get","environment":"m"}`).hasNot(t, "literal-998877", theSecret)
