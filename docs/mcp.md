@@ -2,8 +2,8 @@
 
 With `-mcp`, grpcui is also an [MCP](https://modelcontextprotocol.io) server. An AI assistant
 such as Claude Code can then find your methods, call them with your headers and variables,
-and read the answers. You are asked in the web UI before it calls a method, and it sees the
-values in an answer only if you say so. To skip that, see
+run your [flows](rpc-flows.md), and read the answers. You are asked in the web UI before it
+calls a method or runs a flow, and it sees the values in an answer only if you say so. To skip that, see
 [Allowing all calls](#allowing-all-calls).
 
 ```shell
@@ -55,14 +55,36 @@ A call waits 120 seconds (see `-mcp-approval-timeout`). Then, or if the assistan
 no page is open, nothing is sent. The card ignores clicks for the first moment after it shows
 up, so that a click meant for something else doesn't answer it.
 
+### Flows
+
+When the assistant runs a [flow](rpc-flows.md) or a [passkey flow](passkeys.md), one card
+covers the whole run. It lists every method the flow can call, its passkey flows, the
+environment, what it asks the assistant for, where it uses secrets, and the variables it
+saves; open *Definition* for everything. The flow runs as the card shows it, also if you
+change it in the meantime.
+
+**Always allow in …** covers later runs of the flow in that environment, until the flow or a
+passkey flow it runs changes. Then you are asked again, and the card says so. It doesn't cover
+calls outside the flow, and always allowing a method doesn't cover flows that call it.
+
+**Let the assistant see the values** is for all answers in the run. When it is off, the
+assistant sees the status of each step, and only the numbers of the options in a list, not
+their texts.
+
+### Imports and saved requests
+
+Before the assistant adds flows or a saved request, a card shows each one with its definition.
+If it wants to replace a flow of yours, the card says so and shows yours too. This can't be
+always allowed.
+
 ### Allowing all calls
 
 ```shell
 grpcui -mcp -mcp-allow-all -port 8080 -plaintext localhost:9019
 ```
 
-With `-mcp-allow-all`, every call is sent right away, without a card and without an open
-grpcui page, and the assistant sees the values in the answers. **That includes methods that
+With `-mcp-allow-all`, every call, flow and import goes ahead right away, without a card and
+without an open grpcui page, and the assistant sees the values in the answers. **That includes methods that
 change or delete data, and nobody checks a call first**, so only use it with a server for
 development or testing. What it means:
 
@@ -73,6 +95,7 @@ development or testing. What it means:
   its calls are still in History.
 - Your own calls in history stay hidden from the assistant, except for methods you *always
   allowed* with their values.
+- It can replace your flows with others of the same name.
 - Nothing is added to **Always allowed**, so without the flag, grpcui asks you again.
 
 grpcui prints a warning when it starts, and the Assistant sheet shows one.
@@ -84,10 +107,10 @@ opens a sheet with:
 
 - the address and the command to connect Claude Code, and which clients are connected;
 - **Pause the assistant**: denies waiting calls, stops running ones and refuses new ones,
-  until you turn it off or restart grpcui;
-- **Notify me on this computer when a call waits**, for when the page is hidden. The
+  until you turn it off or restart grpcui. It also stops runs of flows;
+- **Notify me on this computer when it waits for me**, for when the page is hidden. The
   notification has the method's name but nothing of the request;
-- **Always allowed**: the methods you allowed, per environment, with a switch for the values
+- **Always allowed**: the methods and flows you allowed, per environment, with a switch for the values
   and a button to remove each.
 
 The assistant's calls also show up in [History](history-saved-drafts.md#history), with an
@@ -103,15 +126,61 @@ database, so they are gone after a restart.
 | `describe_method` | A method's messages with their comments, and the names of the headers you have set for it | no |
 | `invoke_method` | Calls a method | unless allowed, or with `-mcp-allow-all` |
 | `read_history` | Recent calls, the assistant's and yours. For your calls it sees which fields and headers were set, not their values, unless the method is allowed with values | no |
+| `list_flows` | Your flows, or the steps of one | no |
+| `run_flow` | Runs a flow or passkey flow until it ends or asks for something | unless allowed, or with `-mcp-allow-all` |
+| `continue_flow` | Answers what a run asks for, or stops it | no; the run was allowed |
+| `import_flows` | Adds or replaces flows | yes, except with `-mcp-allow-all`; not to only check them |
+| `export_flows` | Your flows as JSON, without the credentials in them | no |
+| `list_passkeys` | The site and user of the passkeys grpcui made, never the private key | no |
+| `list_saved` | Your saved requests, without the credentials in them | no |
+| `save_request` | Adds a saved request | yes, except with `-mcp-allow-all` |
+| `set_variable`, `remove_variable` | Changes a variable in an [environment of its own](#environments-of-the-assistant) | no |
+| `reload_schema` | Loads the methods again, like the button in the web UI. Not there if grpcui can't reload | no |
+
+It can't change Globals, your environments, your headers or the selected environment, delete
+flows, passkeys or history, or allow its own calls.
 
 A call uses the server grpcui is connected to, the environment selected in the web UI, and
-your global, package, service and method headers. The assistant can't pick the environment; it
-can only say which one it expects, and the call fails if another is selected. It can use
+your global, package, service and method headers. The assistant can't pick another environment
+of yours; it can only say which one it expects, and the call fails if another is selected. It
+can use an [environment of its own](#environments-of-the-assistant) instead. It can use
 `{{variables}}` without seeing the values of secret ones.
 
 It is stricter than the form, so that the card shows what the server gets. Nothing is sent if
 a variable isn't defined, a field is set twice, a field that takes one value gets a list, or a
 header is one that gRPC sets itself (such as `user-agent`).
+
+### Running flows
+
+`run_flow` runs a flow in grpcui itself, so no page has to be open for it, except to allow it.
+It returns when the flow ends, or when it needs something: a value for an *Ask the user*
+step, a choice from a list, or which passkey to use. The assistant then goes on with
+`continue_flow`. A run that nobody answers for 30 minutes is stopped, and so is one whose
+request the assistant cancels while calls are being made.
+
+The answer has the status of the run (`waiting`, `success`, `outcome`, `fail` or `stopped`)
+and of each step, the history ids of the calls, and the variables. Values of secret variables
+and of *secret* inputs are never in it.
+
+Passkey flows use the passkeys grpcui makes itself. A flow that uses
+[your device's passkeys](passkeys.md) needs your browser, so the assistant can't run it.
+
+Without an environment name, a run uses your selected environment and Globals, but what it
+saves is gone when it ends; steps that save to Globals or Global metadata don't change them.
+With a name, it uses and saves in that environment of the assistant.
+
+### Environments of the assistant
+
+The assistant can make environments of its own, by giving `run_flow`, `invoke_method` or
+`set_variable` a name that you don't use. It can save values there: with `set_variable`, with a
+flow, or with `save` in `invoke_method`, which takes a value from the answer. A token it saves
+is a secret variable, and the assistant can use it in later calls without ever seeing it. A
+flow step that also sends the variable as a header does so for the calls in that environment
+only.
+
+You find them under **Variables** with your own, where you can change or delete them. If you
+select one, the assistant can't change it until you select another. Its headers are only sent
+with the assistant's calls. The assistant can have at most 50.
 
 Limits:
 
@@ -123,6 +192,8 @@ Limits:
 | Size of the responses | 100 kB | 100 kB |
 | Waiting calls | | 5 |
 | Running calls (more wait up to 10 s) | | 8 |
+| Runs of flows, also those that wait for the assistant | | 10 |
+| Flows in one import | | 50 |
 | Places in one call where secrets or headers are used | | 100 |
 
 With `-max-time`, calls can't take longer than that either. A stream that reaches a limit is
@@ -135,14 +206,19 @@ Errors the tools return:
 |---|---|
 | `denied`, `paused` | You denied the call, or paused the assistant. |
 | `approval_timeout`, `no_page_open` | Nobody answered, or no grpcui page was open. |
-| `busy` | Too many calls are waiting or running. |
+| `busy` | Too many calls or flows are waiting or running. |
 | `environment_mismatch` | Another environment is selected than the assistant expects. |
 | `unknown_method`, `unknown_variable`, `invalid_request`, `not_found` | Something in the request is wrong. |
+| `unknown_flow`, `ambiguous_flow`, `unknown_run`, `not_waiting` | There is no such flow or run, several flows have the name, or the run asks for nothing. |
+| `needs_browser` | The flow uses the passkeys of your device. |
+| `not_your_environment`, `environment_selected`, `unknown_environment`, `too_many_environments` | The environment is yours, or can't be used or made now. |
+| `flows_changed`, `too_large`, `reload_failed` | Your flows changed while the import waited, the export is too large, or the server gave no schema. |
 | `no_schema`, `server_down` | grpcui has no methods yet, or can't reach the gRPC server. |
 | `cancelled` | The assistant cancelled the call, or grpcui was stopped. |
 | `internal` | Something else; see grpcui's log. |
 
-With each of these, nothing was sent. A call that was sent and failed returns the gRPC status.
+With each of these, nothing was sent, except that a run of a flow that is cancelled may have
+made calls already; they are in History. A call that was sent and failed returns the gRPC status.
 
 ## What is hidden
 
@@ -158,7 +234,7 @@ or `[hidden]`:
 It can't recognise a secret that
 
 - isn't marked as secret, or that grpcui has never seen, such as a new token in the answer to
-  a login call. Leave the values hidden for such methods;
+  a login call. Leave the values hidden for such methods, or let the assistant save it;
 - the server changed (hashed, encrypted, reversed, in another case), split up or cut short;
 - is shorter than 4 characters and part of a longer text.
 

@@ -180,6 +180,8 @@ credential and the request.
 
 Inside an [RPC flow](rpc-flows.md#passkey-steps), a passkey step runs the whole passkey flow.
 
+An [AI assistant](mcp.md#running-flows) can run flows that use grpcui's passkey, with your OK.
+
 ## The Passkeys sheet
 
 The key button opens the Passkeys sheet.

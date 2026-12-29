@@ -92,7 +92,7 @@ See [Using grpcui as a library](docs/command-line.md#using-grpcui-as-a-library).
   and secrets left out by default.
 
 **Automation**
-- **AI assistants**: with `-mcp`, an assistant such as Claude Code can call methods over MCP.
+- **AI assistants**: with `-mcp`, an assistant such as Claude Code can call methods and run flows over MCP.
   The web UI asks you first, and hides secrets and, unless you allow it, response values.
 - **Variables and environments**: `{{name}}` in request fields and headers, Globals plus
   environments such as `dev` and `staging`, secret values, and built-in values such as

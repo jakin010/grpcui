@@ -194,6 +194,9 @@ The run ends as:
 While a flow runs, its values override Globals and the selected environment. They are
 dropped when the run ends, except those saved to an environment or Globals.
 
+An [AI assistant](mcp.md#running-flows) can run flows too, with your OK. It then answers the
+*Ask the user* steps, and saves values only for the run or in an environment of its own.
+
 ## UNAUTHENTICATED offer
 
 Tick **Offer this flow when a request fails with UNAUTHENTICATED** on a flow that gets a new

@@ -129,7 +129,7 @@ The **Fake data** button is a separate feature that fills the form directly; it 
 | Place | Substituted |
 |---|---|
 | Invoke (unary and streaming, including later Send) | Body and every header |
-| Calls of an [AI assistant](mcp.md) | Body and headers; an undefined name is an error, and nothing is sent |
+| Calls of an [AI assistant](mcp.md) | Body and headers; an undefined name is an error, and nothing is sent. In a flow it runs, it is sent as written |
 | RPC flow and passkey flow steps | Body and headers (inherited and the step's own); undefined names are noted on RPC steps only. In passkey flows, and in passkey steps of an RPC flow, they are sent as written with no warning |
 | Flow generated values, input labels and choice lists | Yes |
 | The grpcurl tab | Headers always; the body only when at least one variable is defined (otherwise built-ins such as `{{$uuid}}` stay as placeholders). Built-in values are made up separately, so they won't match what Invoke sends |

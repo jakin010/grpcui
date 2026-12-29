@@ -328,6 +328,9 @@ shape:
 
 ## Importing
 
+An [AI assistant](mcp.md) can import and export flows in the same format. It asks you before an
+import, imports nothing if one flow is invalid, and can replace a flow that has the same name.
+
 ### What a file may contain
 
 | File content | Imported as |

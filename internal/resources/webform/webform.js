@@ -1585,6 +1585,12 @@ window.initGRPCForm = function(cfg) {
         if (key === "request") {
             return "this request";
         }
+        if (key === "environment") {
+            return "the assistant's environment";
+        }
+        if (key === "flow") {
+            return "the flow";
+        }
         return key.slice(key.indexOf(":") + 1);
     }
 
@@ -5908,6 +5914,9 @@ window.initGRPCForm = function(cfg) {
         if (byAssistant(item) && item.environment) {
             meta.push(item.environment);
         }
+        if (byAssistant(item) && item.flow) {
+            meta.push("flow " + showHidden(item.flow));
+        }
         const load = h("button", {type: "button", class: "btn btn-outline btn-xs", disabled: !valid}, "Load");
         const save = h("button", {type: "button", class: "btn btn-ghost btn-icon btn-xs", "aria-label": "Save as a saved request", "data-tooltip": "Save as a saved request"}, icon("bookmark", 14));
         const del = h("button", {type: "button", class: "btn btn-ghost btn-icon btn-xs", "aria-label": "Delete entry", "data-tooltip": "Delete"}, icon("trash", 14));
@@ -7491,6 +7500,11 @@ window.initGRPCForm = function(cfg) {
             const del = h("button", {type: "button", class: "btn btn-ghost btn-xs"}, icon("trash", 13), "Delete");
             del.addEventListener("click", () => deleteEnvironment(env));
             head.push(h("div", {class: "env-actions"}, use, h("div", {class: "gu-spacer"}), rename, del));
+            if (env.source === "assistant") {
+                const names = (env.headers || []).map(x => x.name).join(", ");
+                head.push(h("p", {class: "muted text-sm", text: "Made by an AI assistant, for its own runs and calls. It can't change this environment while you use it." +
+                    (names ? " Its calls also send: " + showHidden(names) + "." : "")}));
+            }
         }
         v.error = h("p", {class: "dialog-error", role: "alert"});
         v.error.hidden = true;
@@ -11193,7 +11207,7 @@ window.initGRPCForm = function(cfg) {
     function updateAssistantButton() {
         const n = assistant.approvals.length;
         const btn = qs("#gu-assistant-btn");
-        const text = n ? "Assistant: " + plural(n, "call") + " waiting" : assistant.paused ? "Assistant (paused)" : assistant.allowAll ? "Assistant (all calls allowed)" : "Assistant";
+        const text = n ? "Assistant: " + plural(n, "request") + " waiting" : assistant.paused ? "Assistant (paused)" : assistant.allowAll ? "Assistant (all calls allowed)" : "Assistant";
         btn.setAttribute("aria-label", text);
         btn.setAttribute("data-tooltip", text);
         btn.classList.toggle("waiting", n > 0);
@@ -11211,7 +11225,7 @@ window.initGRPCForm = function(cfg) {
                 notified.add(ap.id);
                 try {
                     // the same tag in several tabs shows only one
-                    const n = new Notification("An assistant wants to call " + showHidden(ap.method), {body: "It waits for your answer in grpcui.", tag: "grpcui-" + ap.id});
+                    const n = new Notification("An assistant wants to " + askWants(ap).what + ": " + askWants(ap).name, {body: "It waits for your answer in grpcui.", tag: "grpcui-" + ap.id});
                     n.onclick = () => window.focus();
                 } catch (e) {
                     // some browsers only let service workers do this
@@ -11244,7 +11258,61 @@ window.initGRPCForm = function(cfg) {
         return [showHidden(use)];
     }
 
+    // What the card says the assistant wants.
+    function askWants(ap) {
+        const what = ap.kind === "flow" ? "run a flow" : ap.kind !== "import" ? "call a method"
+            : ap.import.every(x => x.type === "saved") ? "save a request" : "import " + plural(ap.import.length, "flow");
+        const name = ap.kind === "flow" ? ap.flow.name : ap.kind === "import" ? ap.import[0].name : ap.method;
+        return {what: what, name: showHidden(name)};
+    }
+
+    function askDefinition(title, text) {
+        return h("details", {class: "ask-headers"},
+            h("summary", null, icon("chevron-down", 14, "chevron"), title), codeBlock(showHidden(text)));
+    }
+
+    // The part of the card that says what a run of a flow does.
+    function askFlowBody(ap) {
+        const f = ap.flow;
+        const names = list => list.map(n => "{{" + showHidden(n) + "}}").join(", ");
+        const list = (title, items) => [h("div", {class: "md-title", text: title}), h("ul", {class: "ask-list"}, items.map(x => h("li", null, x)))];
+        return [
+            h("div", {class: "ask-method", text: showHidden(f.name)}),
+            h("div", {class: "ask-badges"},
+                h("span", {class: "badge " + (ap.environment ? "badge-secondary" : "badge-outline"), text: envLabel(ap.environment)}),
+                h("span", {class: "badge badge-outline mono", text: showHidden(ap.server)}),
+                h("span", {class: "badge badge-outline", text: f.type === "passkey" ? "Passkey flow" : "Flow"})),
+            f.changed ? h("div", {class: "alert alert-warning"}, icon("alert", 16), h("div", {class: "alert-body"},
+                h("div", {class: "alert-title", text: "This flow changed since you always allowed it."}))) : null,
+            list("Can call", f.calls.map(c => [
+                h("span", {class: "mono", text: showHidden(c.method)}),
+                c.passkeyFlow && f.type !== "passkey" ? h("span", {class: "muted text-sm", text: " in the passkey flow " + showHidden(c.passkeyFlow)}) : null,
+                c.missing ? h("span", {class: "muted text-sm", text: " (not on this server)"}) : null,
+                c.uses.map(u => h("div", {class: "text-sm ask-use"}, useText(u)))])),
+            f.uses.length ? list("Generated values", f.uses.map(useText)) : null,
+            f.asks.length ? list("Asks the assistant for", f.asks.map(showHidden)) : null,
+            h("p", {class: "muted text-sm", text: !f.saves.length ? "Saves no variables."
+                : f.keeps ? "Saves " + names(f.saves) + " in the assistant's environment " + showHidden(ap.environment) + "."
+                    : names(f.saves) + (f.saves.length === 1 ? " is" : " are") + " gone after the run. Your variables don't change."}),
+            askDefinition("Definition", f.definition),
+        ];
+    }
+
+    function askImportBody(ap) {
+        const says = {added: "New", renamed: "New, under another name", replaced: "Replaces yours"};
+        return ap.import.map(x => h("div", {class: "ask-import"},
+            h("div", {class: "ask-method", text: showHidden(x.storedName || x.name)}),
+            h("div", {class: "ask-badges"},
+                h("span", {class: "badge " + (x.status === "replaced" ? "badge-destructive" : "badge-secondary"), text: says[x.status] || x.status}),
+                h("span", {class: "badge badge-outline", text: x.type === "saved" ? "Saved request" : x.type === "passkey" ? "Passkey flow" : "Flow"})),
+            x.methods.length ? h("div", {class: "mono text-sm ask-use", text: x.methods.map(showHidden).join("\n")}) : null,
+            askDefinition(x.before ? "New definition" : "Definition", x.definition),
+            x.before ? askDefinition("Yours, which is lost", x.before) : null));
+    }
+
     function buildAsk(ap) {
+        const isCall = ap.kind !== "flow" && ap.kind !== "import";
+        const wants = askWants(ap);
         const envName = ap.environment ? showHidden(ap.environment) : "";
         const count = h("span", {class: "muted text-sm"});
         const left = h("span", {class: "muted text-sm ask-left"});
@@ -11253,7 +11321,7 @@ window.initGRPCForm = function(cfg) {
         const values = h("input", {type: "checkbox", class: "switch", checked: !!ap.showValues, "aria-label": "Let the assistant see the values"});
         const deny = h("button", {type: "button", class: "btn btn-outline btn-sm"}, "Deny");
         const always = h("button", {type: "button", class: "btn btn-outline btn-sm"}, envName ? "Always allow in " + envName : "Always allow with no environment");
-        const once = h("button", {type: "button", class: "btn btn-primary btn-sm"}, "Allow once");
+        const once = h("button", {type: "button", class: "btn btn-primary btn-sm"}, ap.kind === "import" ? "Allow" : "Allow once");
         const uses = ap.newUses || [];
         const creds = ap.credentialFields || [];
         const headers = (ap.headers || []).map(m => {
@@ -11262,11 +11330,10 @@ window.initGRPCForm = function(cfg) {
                 h("td", null, m.hidden ? h("span", {class: "muted", text: "Hidden"}) : showHidden(m.value), h("span", {class: "muted text-sm", text: " " + from})));
         });
         const messages = ap.messages || [];
-        const el = h("section", {class: "ask", "aria-label": "An assistant wants to call a method"},
-            h("div", {class: "ask-head"}, icon("bot", 16),
-                h("span", {class: "ask-title"}, ap.client ? "“" + showHidden(ap.client) + "” wants to call" : "An assistant wants to call"),
-                count, h("div", {class: "gu-spacer"}), left),
-            h("div", {class: "ask-body"},
+        const saves = (ap.saves || []).map(x => h("li", null, h("code", {class: "mono", text: "{{" + showHidden(x.variable) + "}}"}),
+            " from " + (x.from === "response" ? (x.path ? "the field " : "the whole answer") : "the " + x.from + " "), h("span", {class: "mono", text: showHidden(x.path)})));
+        const callBody = () => [
+
                 h("div", {class: "ask-method mono", text: ap.service + "/" + ap.method}),
                 h("div", {class: "ask-badges"},
                     h("span", {class: "badge " + (envName ? "badge-secondary" : "badge-outline"), text: envLabel(ap.environment)}),
@@ -11281,16 +11348,25 @@ window.initGRPCForm = function(cfg) {
                 ]) : h("p", {class: "muted text-sm", text: "An empty request."}),
                 headers.length ? h("details", {class: "ask-headers"},
                     h("summary", null, icon("chevron-down", 14, "chevron"), plural(headers.length, "header")),
-                    h("div", {class: "kv-wrap"}, h("table", {class: "kv-table"}, headers))) : null),
-            h("div", {class: "ask-foot"},
+                    h("div", {class: "kv-wrap"}, h("table", {class: "kv-table"}, headers))) : null,
+                saves.length ? [h("div", {class: "md-title", text: "Saves in " + envName}), h("ul", {class: "ask-list text-sm"}, saves)] : null,
+        ];
+        const el = h("section", {class: "ask", "aria-label": "An assistant wants to " + wants.what},
+            h("div", {class: "ask-head"}, icon("bot", 16),
+                h("span", {class: "ask-title"}, (ap.client ? "“" + showHidden(ap.client) + "”" : "An assistant") + " wants to " + (isCall ? "call" : wants.what)),
+                count, h("div", {class: "gu-spacer"}), left),
+            h("div", {class: "ask-body"}, isCall ? callBody() : ap.kind === "flow" ? askFlowBody(ap) : askImportBody(ap)),
+            ap.kind === "import" ? h("div", {class: "ask-foot"}, error, h("div", {class: "ask-actions"}, deny, h("div", {class: "gu-spacer"}), once))
+            : h("div", {class: "ask-foot"},
                 h("label", {class: "dlg-switch"}, values, h("span", null,
                     h("span", {class: "dlg-label", text: "Let the assistant see the values"}),
-                    h("span", {class: "dlg-hint", text: "In this answer. Off: it sees only the status and field names."}),
+                    h("span", {class: "dlg-hint", text: isCall ? "In this answer. Off: it sees only the status and field names." : "In the answers of this run. Off: it sees only how each step ended."}),
                     creds.length ? h("span", {class: "dlg-hint ask-credentials", title: creds.join(", "), text: "The answer may contain credentials: " +
                         creds.slice(0, 3).join(", ") + (creds.length > 3 ? " and " + (creds.length - 3) + " more" : "") + "."}) : null)),
                 error,
                 h("div", {class: "ask-actions"}, deny, h("div", {class: "gu-spacer"}), always, once),
-                h("p", {class: "dlg-hint", text: "Always covers any request to this method on this server " + (envName ? "in " + envName : "with no environment") +
+                h("p", {class: "dlg-hint", text: !isCall ? "Allowing covers the whole run. Always covers later runs on this server " + (envName ? "in " + envName : "with no environment") +
+                    " too, until the flow or one of its passkey flows changes." : "Always covers any request to this method on this server " + (envName ? "in " + envName : "with no environment") +
                     ". The switch then also covers your own requests to it in history."})));
         if (el.showPopover) {
             el.setAttribute("popover", "manual");
@@ -11338,7 +11414,7 @@ window.initGRPCForm = function(cfg) {
             clearInterval(ask.tick);
             ask.el.remove();
             if (!answered.has(ask.id)) {
-                toast("The assistant's call is no longer waiting");
+                toast("The assistant's request is no longer waiting");
             }
             ask = null;
         }
@@ -11359,7 +11435,7 @@ window.initGRPCForm = function(cfg) {
             askStatus.textContent = "";
             setTimeout(() => {
                 if (ask === card) {
-                    askStatus.textContent = "An assistant wants to call " + waiting[0].method + ". Answer in the card at the end of the page.";
+                    askStatus.textContent = "An assistant wants to " + askWants(waiting[0]).what + ": " + askWants(waiting[0]).name + ". Answer in the card at the end of the page.";
                 }
             }, 100);
         }
@@ -11440,21 +11516,25 @@ window.initGRPCForm = function(cfg) {
             refreshAssistant();
         };
         const permRow = p => {
+            const isFlow = p.service.startsWith("flow:");
+            // a flow's uses are its hash and what is in the definition
+            const uses = isFlow ? [] : p.uses || [];
             const values = h("input", {type: "checkbox", class: "switch", checked: p.showValues, "aria-label": "Let the assistant see the values of " + p.method});
             const remove = h("button", {type: "button", class: "btn btn-ghost btn-icon btn-xs", "aria-label": "Remove the permission for " + p.method, "data-tooltip": assistant.allowAll ? "Remove" : "Remove: ask again"}, icon("trash", 14));
             values.addEventListener("change", () => changePerm(p, {method: "PUT", body: {showValues: values.checked}}));
             remove.addEventListener("click", () => changePerm(p, {method: "DELETE"}));
             return h("div", {class: "as-perm"},
                 h("div", {class: "as-perm-main"},
-                    h("div", {class: "mono as-perm-method", text: p.service + "/" + p.method}),
-                    (p.uses || []).map(u => h("div", {class: "muted text-sm"}, useText(u)))),
+                    h("div", {class: "mono as-perm-method", text: isFlow ? showHidden(p.method) : p.service + "/" + p.method}),
+                    isFlow ? h("div", {class: "muted text-sm", text: (p.service === "flow:passkey" ? "Passkey flow" : "Flow") + ", until it changes"}) : null,
+                    uses.map(u => h("div", {class: "muted text-sm"}, useText(u)))),
                 h("label", {class: "as-perm-values text-sm", "data-tooltip": "Let the assistant see the values in answers, and in history"}, "Values", values),
                 remove);
         };
         const render = () => {
             clients.textContent = assistant.clients.length ? "Connected: " + assistant.clients.map(showHidden).join(", ") : "Nothing is connected.";
             pause.checked = assistant.paused;
-            sheet.setDescription(about + (assistant.allowAll ? "" : " You are asked before it calls one."));
+            sheet.setDescription(about + (assistant.allowAll ? "" : " You are asked before it calls one or runs a flow."));
             allowAll.hidden = !assistant.allowAll;
             notifySetting.hidden = !!assistant.allowAll; // none will wait
             permsUnused.hidden = !assistant.allowAll || assistant.permissions.length === 0;
@@ -11470,8 +11550,8 @@ window.initGRPCForm = function(cfg) {
                 : Array.from(groups.values()).map(list => h("div", {class: "as-group"},
                     h("div", {class: "md-title", text: envLabel(list[0].environment)}), list.map(permRow)))));
         };
-        const notifySetting = setting(notify, "Notify me on this computer when a call waits", "While this page is hidden.");
-        const about = "Lets an AI assistant call methods through grpcui, over MCP.";
+        const notifySetting = setting(notify, "Notify me on this computer when it waits for me", "While this page is hidden.");
+        const about = "Lets an AI assistant call methods and run flows through grpcui, over MCP.";
         const sheet = openSheet({
             title: "Assistant",
             description: about,
@@ -11591,6 +11671,11 @@ window.initGRPCForm = function(cfg) {
                         }
                         if (type === "hello" || type === "settings") {
                             refreshSettings();
+                        }
+                        if (type === "library") {
+                            reloadSaved();
+                            reloadRpcFlows();
+                            reloadPasskeys().catch(() => {});
                         }
                         replaced = replaced || type === "replaced";
                     }
