@@ -463,8 +463,9 @@ func (t *tools) describeEntry(h historyEntry, md *desc.MethodDescriptor, allowed
 	if h.Template != nil && mine && h.Flow == "" {
 		// as the assistant wrote it; redacting it would confirm guesses
 		e.Request = asMessages(md, h.Template)
-	} else if h.Template != nil && allowed {
-		// the variables in it are not filled in
+	} else if h.Template != nil && allowed && (!mine || t.sharesRun(h.ID)) {
+		// The variables in it are not filled in. In a run of a passkey flow it
+		// has values of the answer before it, which can be hidden ones.
 		e.Request = t.redact.messages(asMessages(md, h.Template))
 	} else if md != nil {
 		// entries without a template have values filled in, maybe old ones
@@ -487,6 +488,13 @@ func (t *tools) describeEntry(h historyEntry, md *desc.MethodDescriptor, allowed
 		}
 	}
 	return e
+}
+
+// sharesRun reports whether the assistant may see the values of the run that
+// made a call. After a restart that isn't known.
+func (t *tools) sharesRun(historyID int64) bool {
+	a, ok := t.answers.get(historyID)
+	return ok && a.showValues
 }
 
 // asMessages returns the messages of a history entry, which are in an array

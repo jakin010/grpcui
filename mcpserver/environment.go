@@ -183,11 +183,14 @@ func (t *tools) saveValues(ctx context.Context, call *preparedCall, res *grpcui.
 			continue
 		}
 		secret, label := s.secretly() || !showValues, "{{"+s.Variable+"}}"
-		if s.secretly() {
-			t.redact.addSecret(value, label)
-		} else if secret {
+		if !showValues {
 			t.redact.addAnswer(value, label)
 		}
+		if s.secretly() {
+			t.redact.addSecret(value, label)
+		}
+		// a secret that the server sent back
+		secret = secret || t.redact.library.String(value) != value
 		if err := t.library.SetAssistantVariable(ctx, call.environmentID, s.Variable, value, secret); err != nil {
 			e := t.toToolError("invoke_method", environmentError(call.environment, err))
 			failed = append(failed, notSaved{s.Variable, e.Message})

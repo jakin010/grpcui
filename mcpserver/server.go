@@ -77,6 +77,7 @@ func (s *Server) Attach(host standalone.MCPHost) (mcpHandler, ui http.Handler) {
 		host.ServerID = host.Target
 	}
 	redact := newRedactor()
+	redact.isField = func(name string) bool { return hasField(host.Methods(), name) }
 	ans := &answers{}
 	appr := newApprovals(s.store, host.ServerID, s.events, s.opts)
 	s.mu.Lock()

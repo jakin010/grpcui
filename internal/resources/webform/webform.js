@@ -8493,7 +8493,7 @@ window.initGRPCForm = function(cfg) {
                 }
                 // the variables in the request are filled in later, and the
                 // server must not be able to ask for one
-                if (src.from === "response" && hasVariable(v)) {
+                if (src.from !== "value" && hasVariable(v)) {
                     problems.push(path + ": the begin response has a {{variable}} at " + src.path);
                     continue;
                 }
@@ -11263,6 +11263,10 @@ window.initGRPCForm = function(cfg) {
                     : [puts, strong(rest.slice(0, at)), " in the header ", mono(where)];
             }
             return [puts, strong(rest.slice(0, at))].concat(where ? [" in the field ", mono(where)] : [" in the message"]);
+        }
+        if (kind === "own-name") {
+            const at = rest.indexOf("=");
+            return ["Uses its ", mono("{{" + rest.slice(0, at) + "}}"), ", now ", mono(rest.slice(at + 1)), ", as the name of a field or header"];
         }
         if (kind === "header") {
             return ["Sets the header ", mono(rest)];

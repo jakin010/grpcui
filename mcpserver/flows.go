@@ -293,9 +293,11 @@ func (t *tools) prepareFlow(client string, def *flowDef, s *snapshot, keeps bool
 	f.view = flowView{Name: def.name, Type: def.kind, Keeps: keeps, Calls: []flowCallView{}, Asks: []string{}, Saves: []string{}, Uses: []string{},
 		Variables: []variableView{}, Definition: t.definitionText(def)}
 
-	vars, ownVars := s.vars(), s.ownVars()
+	find := s.finder()
+	vars, ownVars := find.vars, find.own
 	setByFlow := map[string]bool{} // variables of steps and generated ones
 	generated := map[string]bool{}
+	savedHeader := map[string]bool{} // headers that it saves for later runs
 	uses := []string{"flow:" + def.hash()}
 	// mentions notes the assistant's variables in a text of the flow. One that
 	// the flow sets itself isn't part of the permission, or the second run
@@ -327,16 +329,17 @@ func (t *tools) prepareFlow(client string, def *flowDef, s *snapshot, keeps bool
 		for _, g := range def.rpc.Generate {
 			mentions(g.Value)
 			for _, n := range vars.Text(g.Value).Secrets {
-				f.view.Uses = append(f.view.Uses, secretUse(ownVars, n, "body:{{"+g.Var+"}}"))
+				f.view.Uses = append(f.view.Uses, find.secret(n, "body:{{"+g.Var+"}}")...)
 			}
 			f.view.saves(g.Var, g.SaveTo)
 			delete(vars, g.Var)
+			delete(find.carries, g.Var)
 			generated[g.Var] = true
 		}
 		// Those of steps may not be set yet when a call uses them, so the user's
 		// secrets of the same name still count.
 		for n := range setByFlow {
-			if _, ok := ownVars[n]; ok {
+			if _, ok := ownVars[n]; ok && len(find.carries[n]) == 0 {
 				delete(vars, n)
 			}
 		}
@@ -352,12 +355,16 @@ func (t *tools) prepareFlow(client string, def *flowDef, s *snapshot, keeps bool
 					continue
 				}
 				f.view.Uses = append(f.view.Uses, "header:"+key)
+				if keeps && ex.SaveTo != "" && ex.SaveTo != "flow" {
+					savedHeader[key] = true
+				}
 				mentions(ex.Header + " " + ex.Prefix)
+				f.view.Uses = append(f.view.Uses, find.names(ex.Header)...)
 				for _, n := range vars.Text(ex.Header).Secrets {
-					f.view.Uses = append(f.view.Uses, secretUse(ownVars, n, "header:{name}"))
+					f.view.Uses = append(f.view.Uses, find.secret(n, "header:{name}")...)
 				}
 				for _, n := range vars.Text(ex.Prefix).Secrets {
-					f.view.Uses = append(f.view.Uses, secretUse(ownVars, n, "header:"+key))
+					f.view.Uses = append(f.view.Uses, find.secret(n, "header:"+key)...)
 				}
 			}
 			if st.Type != "input" {
@@ -377,7 +384,7 @@ func (t *tools) prepareFlow(client string, def *flowDef, s *snapshot, keeps bool
 				}
 				mentions(from)
 				for _, n := range vars.Text(from).Secrets {
-					f.view.Uses = append(f.view.Uses, secretUse(ownVars, n, "body:{{"+st.Var+"}}"))
+					f.view.Uses = append(f.view.Uses, find.secret(n, "body:{{"+st.Var+"}}")...)
 				}
 			}
 		}
@@ -390,9 +397,10 @@ func (t *tools) prepareFlow(client string, def *flowDef, s *snapshot, keeps bool
 		md, err := t.prepare.findMethod(v.Method)
 		v.Missing = err != nil
 		mentions(plainText(c.Data()))
+		v.Uses = append(v.Uses, find.names(objectKeys(c.Data())...)...)
 		res, _ := vars.JSON(c.Data())
 		for _, u := range res.Secrets {
-			v.Uses = append(v.Uses, secretUse(ownVars, u.Name, u.Place))
+			v.Uses = append(v.Uses, find.secret(u.Name, u.Place)...)
 		}
 		for path, src := range c.result {
 			if src.From == "" {
@@ -400,16 +408,18 @@ func (t *tools) prepareFlow(client string, def *flowDef, s *snapshot, keeps bool
 			}
 			// the path becomes keys of the request
 			mentions(path)
+			v.Uses = append(v.Uses, find.names(path)...)
 			for _, n := range vars.Text(path).Secrets {
-				v.Uses = append(v.Uses, secretUse(ownVars, n, "body:"+path))
+				v.Uses = append(v.Uses, find.secret(n, "body:"+path)...)
 			}
 			if src.From != "value" {
 				continue
 			}
 			mentions(plainText(src.Value))
+			v.Uses = append(v.Uses, find.names(objectKeys(src.Value)...)...)
 			res, _ := vars.JSON(src.Value)
 			for _, u := range res.Secrets {
-				v.Uses = append(v.Uses, secretUse(ownVars, u.Name, "body:"+path))
+				v.Uses = append(v.Uses, find.secret(u.Name, "body:"+path)...)
 			}
 		}
 		for _, h := range c.Request.Metadata {
@@ -417,11 +427,12 @@ func (t *tools) prepareFlow(client string, def *flowDef, s *snapshot, keeps bool
 				continue
 			}
 			mentions(h.Name + " " + h.Value)
+			v.Uses = append(v.Uses, find.names(h.Name)...)
 			for _, n := range vars.Text(h.Name).Secrets {
-				v.Uses = append(v.Uses, secretUse(ownVars, n, "header:{name}"))
+				v.Uses = append(v.Uses, find.secret(n, "header:{name}")...)
 			}
 			for _, n := range vars.Text(h.Value).Secrets {
-				v.Uses = append(v.Uses, secretUse(ownVars, n, "header:"+reqvars.HeaderKey(h.Name)))
+				v.Uses = append(v.Uses, find.secret(n, "header:"+reqvars.HeaderKey(h.Name))...)
 			}
 			v.Uses = append(v.Uses, "header:"+reqvars.HeaderKey(h.Name))
 		}
@@ -432,7 +443,7 @@ func (t *tools) prepareFlow(client string, def *flowDef, s *snapshot, keeps bool
 			// what the assistant's environment adds or changes
 			service, method := splitMethod(md)
 			for _, h := range reqvars.Resolve(s.chain(service, method)) {
-				inherited := inheritedUses(h, vars, ownVars, setByFlow)
+				inherited := find.inherited(h, setByFlow)
 				if len(inherited) > 0 {
 					mentions(h.Name + " " + h.Value)
 				}
@@ -440,7 +451,7 @@ func (t *tools) prepareFlow(client string, def *flowDef, s *snapshot, keeps bool
 				for _, u := range inherited {
 					// A header that this flow saved in an earlier run isn't a
 					// new use, or the second run would ask again.
-					if h.Source != fromEnvironment || !slices.Contains(f.view.Uses, u) {
+					if h.Source != fromEnvironment || !savedHeader[reqvars.HeaderKey(h.Name)] || !slices.Contains(f.view.Uses, u) {
 						uses = append(uses, "in:"+v.Method+":"+u)
 					}
 				}
@@ -891,14 +902,18 @@ func (r *flowRun) Ask(ctx context.Context, q flows.Question) (flows.Answer, erro
 func (r *flowRun) SetVariable(ctx context.Context, v flows.Variable) error {
 	// what the user didn't let the assistant see must not be shown by a later
 	// call that uses the variable either
-	if label := "{{" + v.Name + "}}"; v.Secret {
-		r.t.redact.addSecret(v.Value, label)
-	} else if v.FromResponse && !r.g.showValues {
-		v.Secret = true
+	label, hidden := "{{"+v.Name+"}}", v.FromResponse && !r.g.showValues
+	if hidden {
 		r.t.redact.addAnswer(v.Value, label)
 	}
+	if v.Secret {
+		r.t.redact.addSecret(v.Value, label)
+	}
+	v.Secret = v.Secret || hidden
 	if v.SaveTo != "flow" && r.f.keeps {
-		if err := r.t.library.SetAssistantVariable(ctx, r.f.environmentID, v.Name, v.Value, v.Secret); err != nil {
+		// also if it is a secret that the server sent back
+		secret := v.Secret || r.t.redact.library.String(v.Value) != v.Value
+		if err := r.t.library.SetAssistantVariable(ctx, r.f.environmentID, v.Name, v.Value, secret); err != nil {
 			return r.hostError(err)
 		}
 	}

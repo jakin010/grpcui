@@ -597,7 +597,11 @@ func (r *runner) runStep(ctx context.Context, f *Flow, at int) (next int, end *E
 				}
 				continue
 			}
-			v := Variable{Name: ex.Var, Value: text(val), SaveTo: ex.SaveTo, FromResponse: true,
+			saveTo := ex.SaveTo
+			if saveTo == "" {
+				saveTo = "flow" // the header too
+			}
+			v := Variable{Name: ex.Var, Value: text(val), SaveTo: saveTo, FromResponse: true,
 				Secret: st.Secret || res.secret || sensitivePath(ex) || reqvars.Sensitive(ex.Header)}
 			err := r.save(ctx, v)
 			if err == nil && ex.Header != "" {

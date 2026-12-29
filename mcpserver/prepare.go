@@ -314,6 +314,9 @@ func (p *preparer) newSnapshot(cc *storage.CallContext) *snapshot {
 			case env.Source == storage.SourceAssistant && !credentials[v.Name]:
 				// it may only be secret because values were hidden
 				p.redact.addAnswer(v.Value, label)
+			case env.Source == storage.SourceAssistant:
+				p.redact.addAnswer(v.Value, label) // its keys too
+				p.redact.addSecret(v.Value, label)
 			default:
 				p.redact.addSecret(v.Value, label)
 			}
@@ -358,14 +361,82 @@ func (s *snapshot) ownVars() map[string]variableView {
 	return out
 }
 
-// secretUse is the use of a secret variable in a place. A secret of the
+// useFinder works out the uses of secrets and names that the user is asked
+// about.
+type useFinder struct {
+	// vars are the ones in effect. Those of the assistant that carry a secret
+	// of the user are secret here. Nothing else may show that, since the
+	// assistant could use it to check guesses.
+	vars    reqvars.Vars
+	own     map[string]variableView
+	carries map[string][]string // names of own variables -> secrets in them
+}
+
+func (s *snapshot) finder() *useFinder {
+	f := &useFinder{vars: s.vars(), own: s.ownVars(), carries: map[string][]string{}}
+	if len(f.own) == 0 {
+		return f
+	}
+	users := map[string]*redactor{}
+	for _, env := range append([]storage.Environment{s.Globals}, s.Environments...) {
+		if env.Source == storage.SourceAssistant {
+			continue
+		}
+		for _, v := range env.Vars {
+			if s.secret[v.Name] {
+				if users[v.Name] == nil {
+					users[v.Name] = newPlainRedactor()
+				}
+				users[v.Name].addSecret(v.Value, "\x00")
+			}
+		}
+	}
+	for name, v := range f.own {
+		texts := append(append([]string{v.Value}, jsonLeaves(v.Value)...), objectKeys([]byte(v.Value))...)
+		for user, r := range users {
+			if slices.ContainsFunc(texts, func(t string) bool { return r.String(t) != t }) {
+				f.carries[name] = append(f.carries[name], user)
+				vr := f.vars[name]
+				vr.Secret = true
+				f.vars[name] = vr
+			}
+		}
+		slices.Sort(f.carries[name])
+	}
+	return f
+}
+
+// secret returns the uses of a secret variable in a place. A secret of the
 // assistant is another use than one of the user with the same name: it can be
 // removed without asking, and then the user's is sent.
-func secretUse(ownVars map[string]variableView, name, place string) string {
-	if _, ok := ownVars[name]; ok {
-		return "own-secret:" + name + "@" + place
+func (f *useFinder) secret(name, place string) []string {
+	v, isOwn := f.own[name]
+	if !isOwn {
+		return []string{"secret:" + name + "@" + place}
 	}
-	return "secret:" + name + "@" + place
+	var uses []string
+	if v.Secret {
+		uses = append(uses, "own-secret:"+name+"@"+place)
+	}
+	for _, n := range f.carries[name] {
+		uses = append(uses, "secret:"+n+"@"+place)
+	}
+	return uses
+}
+
+// names returns the uses of the assistant's variables in names of fields and
+// headers. Their values are part of it: another one puts what is allowed in
+// one place in another.
+func (f *useFinder) names(texts ...string) []string {
+	var uses []string
+	for _, t := range texts {
+		for _, n := range reqvars.Names(t) {
+			if v, ok := f.own[n]; ok {
+				uses = append(uses, "own-name:"+n+"="+v.Value)
+			}
+		}
+	}
+	return uses
 }
 
 func splitMethod(md *desc.MethodDescriptor) (service, method string) {
@@ -489,7 +560,8 @@ func (p *preparer) build(s *snapshot, call *preparedCall, args invokeArgs) error
 	vars := s.vars()
 	input := md.GetInputType().GetFullyQualifiedName()
 
-	ownVars := s.ownVars()
+	find := s.finder()
+	ownVars := find.own
 	showOwn := func(name string) {
 		if v, ok := ownVars[name]; ok && v.Secret && !slices.Contains(call.variables, v) {
 			call.variables = append(call.variables, v)
@@ -527,10 +599,13 @@ func (p *preparer) build(s *snapshot, call *preparedCall, args invokeArgs) error
 			badMessage = err
 			continue
 		}
-		for _, u := range res.Secrets {
-			uses = append(uses, secretUse(ownVars, u.Name, u.Place))
-			showOwn(u.Name)
+		if found, err := find.vars.JSON(raw); err == nil {
+			for _, u := range found.Secrets {
+				uses = append(uses, find.secret(u.Name, u.Place)...)
+				showOwn(u.Name)
+			}
 		}
+		uses = append(uses, find.names(objectKeys(raw)...)...)
 		sent = append(sent, res.Sent)
 		call.shown = append(call.shown, res.Shown)
 		call.template = append(call.template, raw)
@@ -573,18 +648,19 @@ func (p *preparer) build(s *snapshot, call *preparedCall, args invokeArgs) error
 		if h.Source == fromAssistant {
 			filledIn = filledIn || len(name.Used) > 0 || len(value.Used) > 0
 			secret = secret || len(name.Secrets) > 0 || len(value.Secrets) > 0
-			for _, n := range name.Secrets {
-				uses = append(uses, secretUse(ownVars, n, "header:{name}"))
+			uses = append(uses, find.names(h.Name)...)
+			for _, n := range find.vars.Text(h.Name).Secrets {
+				uses = append(uses, find.secret(n, "header:{name}")...)
 			}
-			for _, n := range value.Secrets {
-				uses = append(uses, secretUse(ownVars, n, "header:"+reqvars.HeaderKey(h.Name)))
+			for _, n := range find.vars.Text(h.Value).Secrets {
+				uses = append(uses, find.secret(n, "header:"+reqvars.HeaderKey(h.Name))...)
 			}
 		}
 		for _, n := range slices.Concat(name.Secrets, value.Secrets) {
 			showOwn(n)
 		}
 		if h.Source != fromAssistant && call.flow == "" {
-			uses = append(uses, inheritedUses(h, vars, ownVars, nil)...)
+			uses = append(uses, find.inherited(h, nil)...)
 		}
 		sentHeaders = append(sentHeaders, grpcui.Header{Name: name.Sent, Value: value.Sent})
 		show := callHeader{Name: strings.ToLower(name.Shown), Value: value.Shown, From: h.Source}
@@ -658,27 +734,31 @@ func (p *preparer) build(s *snapshot, call *preparedCall, args invokeArgs) error
 	return nil
 }
 
-// inheritedUses returns the uses to ask about for a header that isn't in the
+// inherited returns the uses to ask about for a header that isn't in the
 // request, but which the assistant can still change: one of its environment,
 // or one of the user with a variable that its environment defines or that the
 // flow sets.
-func inheritedUses(h reqvars.Header, vars reqvars.Vars, ownVars map[string]variableView, setByFlow map[string]bool) []string {
+func (f *useFinder) inherited(h reqvars.Header, setByFlow map[string]bool) []string {
 	key := reqvars.HeaderKey(h.Name)
-	isOwn := func(n string) bool { _, ok := ownVars[n]; return ok || setByFlow[n] }
-	switch {
-	case h.Source == fromEnvironment:
-		uses := []string{"header:" + key}
-		for _, n := range vars.Text(h.Name).Secrets {
-			uses = append(uses, secretUse(ownVars, n, "header:{name}"))
+	isOwn := func(n string) bool { _, ok := f.own[n]; return ok || setByFlow[n] }
+	uses := append(f.names(h.Name), "header:"+key)
+	nameSecrets, valueSecrets := f.vars.Text(h.Name).Secrets, f.vars.Text(h.Value).Secrets
+	if h.Source != fromEnvironment {
+		if !slices.ContainsFunc(reqvars.Names(h.Name+" "+h.Value), isOwn) {
+			return nil
 		}
-		for _, n := range vars.Text(h.Value).Secrets {
-			uses = append(uses, secretUse(ownVars, n, "header:"+key))
-		}
-		return uses
-	case slices.ContainsFunc(reqvars.Names(h.Name+" "+h.Value), isOwn):
-		return []string{"header:" + key}
+		// the user put their own secrets there, but not those in the
+		// assistant's variables
+		users := func(n string) bool { return len(f.carries[n]) == 0 }
+		nameSecrets, valueSecrets = slices.DeleteFunc(nameSecrets, users), slices.DeleteFunc(valueSecrets, users)
 	}
-	return nil
+	for _, n := range nameSecrets {
+		uses = append(uses, f.secret(n, "header:{name}")...)
+	}
+	for _, n := range valueSecrets {
+		uses = append(uses, f.secret(n, "header:"+key)...)
+	}
+	return uses
 }
 
 // hideHeader makes the redactor know the whole value of a header that holds a

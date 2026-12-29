@@ -34,6 +34,21 @@ func findField(md *desc.MessageDescriptor, key string) *desc.FieldDescriptor {
 	return md.FindFieldByName(key)
 }
 
+// hasField reports whether a message that the methods use, or one in it, has a
+// field with this name.
+func hasField(methods []*desc.MethodDescriptor, name string) bool {
+	seen := map[string]bool{}
+	var in func(md *desc.MessageDescriptor) bool
+	in = func(md *desc.MessageDescriptor) bool {
+		if md == nil || seen[md.GetFullyQualifiedName()] {
+			return false
+		}
+		seen[md.GetFullyQualifiedName()] = true
+		return findField(md, name) != nil || slices.ContainsFunc(md.GetFields(), func(fd *desc.FieldDescriptor) bool { return in(fd.GetMessageType()) })
+	}
+	return slices.ContainsFunc(methods, func(m *desc.MethodDescriptor) bool { return in(m.GetInputType()) || in(m.GetOutputType()) })
+}
+
 // fieldPaths returns the paths of the fields that are set in messages of a
 // type. They are made of names in the schema only: map keys, the contents of
 // types that hold any JSON, and the lengths of lists are data.

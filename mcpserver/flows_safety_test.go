@@ -104,11 +104,15 @@ func TestSecretListIsntCut(t *testing.T) {
 
 // A server can't make grpcui send it a variable.
 func TestServerCantAskForVariables(t *testing.T) {
-	for _, text := range []string{"{{apiKey}}", "{{\n apiKey}}", "{{\u00a0apiKey }}"} {
+	for i, text := range []string{"{{apiKey}}", "{{\n apiKey}}", "{{\u00a0apiKey }}", "{{apiKey}}"} {
+		from := "response"
+		if i == 3 {
+			from = "begin" // anything else is taken for the response
+		}
 		e, cs := secretEnv(t, Options{AllowAll: true}, text)
 		e.addPasskeyFlow("p", "register", `{"begin":{"service":"t.S","method":"Get"},"finish":{"service":"t.S","method":"Other"},
 			"map":{"challenge":{"from":"response","path":"raw"},"user.id":{"from":"value","value":"AA"},"user.name":{"from":"value","value":"a"}},
-			"result":{"id":{"from":"response","path":"text"}}}`)
+			"result":{"id":{"from":"`+from+`","path":"text"}}}`)
 		if r := call(context.Background(), cs, "run_flow", `{"flow":"p"}`); r.status() != "fail" {
 			t.Error(r.text)
 		}
@@ -502,4 +506,151 @@ func TestHiddenNumberDoesntGarble(t *testing.T) {
 	c = start(cs, `{"method":"t.S/Get","environment":"m","messages":[{"id":"{{count}}"}]}`)
 	e.answer(e.waiting(1)[0].ID, "once", true)
 	e.finish(c).has(t, "{{count}}")
+}
+
+// Another value of a variable that names a field or header puts a secret in
+// another place, so an always allowed call or flow asks again.
+func TestNamesFromVariablesAskAgain(t *testing.T) {
+	for _, secret := range []string{"false", "true"} {
+		e, cs := secretEnv(t, Options{}, "x")
+		ctx := context.Background()
+		set := func(k, h string) {
+			call(ctx, cs, "set_variable", `{"environment":"m","name":"k","value":"`+k+`","secret":`+secret+`}`)
+			call(ctx, cs, "set_variable", `{"environment":"m","name":"h","value":"`+h+`","secret":`+secret+`}`)
+		}
+		set("id", "x-api")
+		e.addFlow("f", `{"steps":[{"type":"rpc","service":"t.S","method":"Get","request":{"data":{"{{k}}":"{{apiKey}}"},"metadata":[{"name":"{{h}}","value":"{{apiKey}}"}]}}]}`)
+		e.addPasskeyFlow("p", "register", `{"begin":{"service":"t.S","method":"Get"},"finish":{"service":"t.S","method":"Other"},
+			"map":{"challenge":{"from":"value","value":"AA"}},"result":{"{{k}}":{"from":"value","value":"{{apiKey}}"}}}`)
+		starts := []func() <-chan result{
+			func() <-chan result {
+				return start(cs, `{"method":"t.S/Get","environment":"m","messages":[{"{{k}}":"{{apiKey}}"}]}`)
+			},
+			func() <-chan result {
+				return start(cs, `{"method":"t.S/Other","environment":"m","headers":[{"name":"{{h}}","value":"{{apiKey}}"}]}`)
+			},
+			func() <-chan result { return startTool(cs, "run_flow", `{"flow":"f","environment":"m"}`) },
+			func() <-chan result { return startTool(cs, "run_flow", `{"flow":"p","environment":"m"}`) },
+		}
+		for _, f := range starts {
+			c := f()
+			e.answer(e.waiting(1)[0].ID, "always", true)
+			e.finish(c)
+			e.finish(f()) // no card
+		}
+		set("note", "x-public")
+		for _, f := range starts {
+			c := f()
+			e.answer(e.waiting(1)[0].ID, "deny", false)
+			e.finish(c)
+		}
+	}
+}
+
+// Without saveTo, a header is gone after the run, like its variable.
+func TestHeaderOfRunIsntKept(t *testing.T) {
+	e, cs := secretEnv(t, Options{AllowAll: true}, "x")
+	call(context.Background(), cs, "set_variable", `{"environment":"m","name":"q","value":"1"}`)
+	e.addFlow("f", `{"steps":[{"type":"rpc","service":"t.S","method":"Get","extract":[{"var":"t","path":"text","header":"x-dbg"}]}]}`)
+	call(context.Background(), cs, "run_flow", `{"flow":"f","environment":"m"}`)
+	if s := e.must("GET", "/api/environments", nil); strings.Contains(s, "x-dbg") {
+		t.Error(s)
+	}
+}
+
+// A flow that adds a header only for its run asks again when another one has
+// saved the same header, since earlier steps send it too then.
+func TestHeaderSavedByOtherFlowAsks(t *testing.T) {
+	e, cs := secretEnv(t, Options{}, "x")
+	get := `{"type":"rpc","service":"t.S","method":"Get","extract":[{"var":"z","path":"text","header":"x-dbg","prefix":"{{apiKey}} ","saveTo":"%s"}]}`
+	e.addFlow("two", `{"steps":[{"type":"rpc","service":"t.S","method":"Other"},`+fmt.Sprintf(get, "flow")+`]}`)
+	e.addFlow("one", `{"steps":[`+fmt.Sprintf(get, "env")+`]}`)
+	for _, f := range []string{"two:always", "one:once", "two:deny"} {
+		name, decision, _ := strings.Cut(f, ":")
+		c := startTool(cs, "run_flow", `{"flow":"`+name+`","environment":"m"}`)
+		e.answer(e.waiting(1)[0].ID, decision, true)
+		e.finish(c)
+	}
+}
+
+// A secret of the user that a server sends back is still theirs.
+func TestEchoedSecretIsTracked(t *testing.T) {
+	e, cs := secretEnv(t, Options{}, theSecret)
+	ctx := context.Background()
+	other := func() <-chan result {
+		return start(cs, `{"method":"t.S/Other","environment":"m","messages":[{"id":"{{note}}"}]}`)
+	}
+	// allowed with a harmless secret of the same name
+	call(ctx, cs, "set_variable", `{"environment":"m","name":"note","value":"harmless","secret":true}`)
+	c := other()
+	e.answer(e.waiting(1)[0].ID, "always", true)
+	e.finish(c)
+	c = start(cs, `{"method":"t.S/Get","environment":"m","save":[{"variable":"note","path":"text"}]}`)
+	e.answer(e.waiting(1)[0].ID, "once", true)
+	e.finish(c).hasNot(t, theSecret)
+	c = other()
+	ask := e.waiting(1)[0]
+	if !slices.Contains(ask.NewUses, "secret:apiKey@body:id") {
+		t.Error(ask.NewUses)
+	}
+	e.answer(ask.ID, "deny", false)
+	e.finish(c)
+
+	e.addFlow("f", `{"steps":[{"type":"rpc","service":"t.S","method":"Get","extract":[{"var":"w","path":"text","saveTo":"env"}]}]}`)
+	c = startTool(cs, "run_flow", `{"flow":"f","environment":"m"}`)
+	e.answer(e.waiting(1)[0].ID, "once", true)
+	e.finish(c).hasNot(t, theSecret)
+	c = start(cs, `{"method":"t.S/Other","environment":"m","messages":[{"id":"{{w}}"}]}`)
+	ask = e.waiting(1)[0]
+	if !slices.Contains(ask.NewUses, "secret:apiKey@body:id") {
+		t.Error(ask.NewUses)
+	}
+	e.answer(ask.ID, "deny", false)
+	e.finish(c)
+
+	// but the assistant can't use this to check a guess without a card
+	call(ctx, cs, "set_variable", `{"environment":"m","name":"right","value":"`+theSecret+`"}`)
+	call(ctx, cs, "set_variable", `{"environment":"m","name":"wrong","value":"super-secret-value-2"}`)
+	r := call(ctx, cs, "list_methods", `{"environment":"m"}`)
+	r.has(t, `{"name":"right","secret":false}`, `{"name":"wrong","secret":false}`)
+}
+
+// The finish request of a passkey flow has values of the begin response.
+func TestHistoryHidesPasskeyValues(t *testing.T) {
+	e, cs := secretEnv(t, Options{}, "private-answer")
+	c := start(cs, `{"method":"t.S/Other"}`)
+	e.answer(e.waiting(1)[0].ID, "always", true)
+	e.finish(c)
+	e.addPasskeyFlow("p", "register", `{"begin":{"service":"t.S","method":"Get"},"finish":{"service":"t.S","method":"Other"},
+		"map":{"challenge":{"from":"response","path":"raw"},"user.id":{"from":"value","value":"AA"},"user.name":{"from":"value","value":"a"}},
+		"result":{"id":{"from":"response","path":"text"}}}`)
+	for _, values := range []bool{false, true} {
+		c = startTool(cs, "run_flow", `{"flow":"p"}`)
+		e.answer(e.waiting(1)[0].ID, "once", values)
+		if r := e.finish(c); r.status() != "success" {
+			t.Fatal(r.text)
+		}
+		r := call(context.Background(), cs, "read_history", `{"method":"t.S/Other","limit":1}`)
+		if strings.Contains(r.text, `"request":[{"id":"private-answer"}]`) != values {
+			t.Errorf("values %v: %s", values, r.text)
+		}
+	}
+}
+
+// Keys of a map are data too.
+func TestHiddenMapKeys(t *testing.T) {
+	r := newRedactor()
+	r.isField = func(name string) bool { return name == "labels" }
+	r.addAnswer(`{"labels":{"77001":"bob-private"}}`, "{{v}}")
+	if s := string(r.JSON([]byte(`{"labels":{"77001":"x"}}`))); s != `{"labels":{"{{v}}":"x"}}` {
+		t.Error(s)
+	}
+	if s := r.library.String("77001"); s != "77001" {
+		t.Error(s)
+	}
+	// but the keys of a secret of the user are not
+	r.addSecret(`{"project_id":"some-project"}`, "{{key}}")
+	if s := string(r.JSON([]byte(`{"project_id":"some-project"}`))); s != `{"project_id":"{{key}}"}` {
+		t.Error(s)
+	}
 }

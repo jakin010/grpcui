@@ -321,7 +321,7 @@ func buildFinish(f *PasskeyDef, beginMsg, credential json.RawMessage, leaves map
 			// must not be able to ask for one, so look at the text itself,
 			// not at JSON, in which it can be written in other ways.
 			v, _ = decode(raw)
-			if src.From == "response" && hasVariable(v) {
+			if src.From != "value" && hasVariable(v) {
 				problems = append(problems, path+": the begin response has a {{variable}} at "+src.Path)
 				continue
 			}

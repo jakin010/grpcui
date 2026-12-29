@@ -41,6 +41,10 @@ type redactor struct {
 	// values that are only hidden because they come from an answer: those can
 	// be anything, such as 1, and hiding them would garble the rest.
 	library *redactor
+	// isField reports whether the schema has a field with this name. Other
+	// object keys of a hidden value are data, such as those of a map.
+	isField  func(string) bool
+	withKeys map[string]bool // values whose keys were added
 }
 
 type secretPattern struct {
@@ -57,7 +61,7 @@ func newRedactor() *redactor {
 }
 
 func newPlainRedactor() *redactor {
-	return &redactor{whole: map[string]string{}, known: map[string]bool{}, seen: map[string]bool{}}
+	return &redactor{whole: map[string]string{}, known: map[string]bool{}, seen: map[string]bool{}, withKeys: map[string]bool{}}
 }
 
 // addSecret adds a secret and the forms that grpcui makes of it when it is
@@ -66,12 +70,58 @@ func (r *redactor) addSecret(value, label string) {
 	if r.library != nil {
 		r.library.addSecret(value, label)
 	}
-	r.addAnswer(value, label)
+	r.learn(value, label)
 }
 
 // addAnswer is addSecret for a value that isn't known to be a credential, but
 // that the user didn't let the assistant see. library doesn't get it.
 func (r *redactor) addAnswer(value, label string) {
+	r.learn(value, label)
+	r.mu.RLock()
+	done := r.withKeys[value] || r.isField == nil
+	r.mu.RUnlock()
+	if done {
+		return
+	}
+	var keys []string
+	for _, k := range objectKeys([]byte(value)) {
+		if !r.isField(k) {
+			keys = append(keys, k)
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.withKeys[value] = true
+	for _, k := range keys {
+		r.add(k, label)
+	}
+}
+
+// objectKeys returns the keys of all objects in a JSON value.
+func objectKeys(raw []byte) (keys []string) {
+	var v any
+	if t := bytes.TrimSpace(raw); len(t) == 0 || t[0] != '{' && t[0] != '[' || json.Unmarshal(t, &v) != nil {
+		return nil
+	}
+	var walk func(any)
+	walk = func(v any) {
+		switch v := v.(type) {
+		case []any:
+			for _, x := range v {
+				walk(x)
+			}
+		case map[string]any:
+			for k, x := range v {
+				keys = append(keys, k)
+				walk(x)
+			}
+		}
+	}
+	walk(v)
+	return keys
+}
+
+func (r *redactor) learn(value, label string) {
 	r.mu.RLock()
 	known := r.known[value]
 	r.mu.RUnlock()

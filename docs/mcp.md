@@ -53,7 +53,9 @@ fields of the response look like they hold a credential.
 
 An allowed method asks again when the assistant does something new with it: puts a secret in
 a field or header where you haven't allowed it, sets a header, or leaves out one of yours. A
-header that its own environment adds, or that uses a variable from it, counts as set by it.
+header that its own environment adds, or that uses a variable from it, counts as set by it. The
+same goes for one of its variables that holds a secret of yours, because a server sent it back,
+and for a new value of one that names a field or header.
 
 A call waits 120 seconds (see `-mcp-approval-timeout`). Then, or if the assistant gives up or
 no page is open, nothing is sent. The card ignores clicks for the first moment after it shows
@@ -245,6 +247,7 @@ It can't recognise a secret that
 - isn't marked as secret, or that grpcui has never seen, such as a new token in the answer to
   a login call. Leave the values hidden for such methods, or let the assistant save it;
 - the server changed (hashed, encrypted, reversed, in another case), split up or cut short;
+- is a key of a map in a saved answer, and is also the name of a field in the schema;
 - is shorter than 4 characters and part of a longer text.
 
 An assistant can also check a guess of a secret with calls that are sent: with a method that
