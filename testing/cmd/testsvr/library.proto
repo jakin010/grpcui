@@ -20,6 +20,10 @@ syntax = "proto3";
 //   - book "owl"                          → no copies: a waiting list
 //   - three wrong locker codes            → ABORTED, and the hold is gone
 //   - more than two books at once         → RESOURCE_EXHAUSTED
+//
+// Photos for the noticeboard are uploaded over HTTP, to a signed address like
+// those of S3-compatible storage. This needs the flag -upload-port. An address
+// works once: a second upload gets 412. A wrong size or type gets 403.
 package librarydemo;
 
 import "google/protobuf/struct.proto";
@@ -41,6 +45,13 @@ service Library {
   rpc FinishTapIn(FinishTapInRequest) returns (FinishTapInResponse);
   // Pays the fine on a card.
   rpc PayFine(PayFineRequest) returns (PayFineResponse);
+
+  // Returns the address to upload a photo to, for 5 minutes, and the headers
+  // that must be sent with it. Needs no pass.
+  rpc StartPhoto(StartPhotoRequest) returns (StartPhotoResponse);
+  // Puts an uploaded photo on the noticeboard. FAILED_PRECONDITION if it
+  // hasn't arrived.
+  rpc FinishPhoto(FinishPhotoRequest) returns (FinishPhotoResponse);
 
   // The methods below need the metadata "authorization: Bearer <desk_token>"
   // and fail with UNAUTHENTICATED without a pass that still works.
@@ -213,6 +224,43 @@ message PayFineResponse {
 
 message Receipt {
   int32 paid_cents = 1;
+}
+
+// ----- photos -----
+
+message StartPhotoRequest {
+  string file_name = 1;
+  // An image, "text/plain" or "video/mp4".
+  string content_type = 2;
+  // The exact size of the file, at most 50 MB.
+  int64 size_bytes = 3;
+}
+
+message StartPhotoResponse {
+  oneof outcome {
+    PhotoUpload upload = 1;
+    Invalid invalid = 2;
+  }
+}
+
+message PhotoUpload {
+  string photo_id = 1;
+  // Send the file here with PUT.
+  string upload_url = 2;
+  // Send these headers exactly as they are.
+  map<string, string> headers = 3;
+  google.protobuf.Timestamp valid_until = 4;
+}
+
+message FinishPhotoRequest {
+  string photo_id = 1;
+  // The ETag header that the upload returned.
+  string etag = 2;
+}
+
+message FinishPhotoResponse {
+  string file_name = 1;
+  int64 size_bytes = 2;
 }
 
 // ----- holds and loans -----

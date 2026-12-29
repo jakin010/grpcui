@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"strings"
 
@@ -34,6 +35,7 @@ func main() {
 	port := flag.Int("port", 0, "Port on which to listen")
 	rpID := flag.String("passkey-rp-id", "localhost", "Relying party ID (site) of the passkey and library demo services")
 	origins := flag.String("passkey-origins", "https://localhost,http://localhost:*", "Comma-separated origins the passkey and library demo services accept; host:* allows any port")
+	uploadPort := flag.Int("upload-port", -1, "Port on which the library demo service takes uploads of photos, or 0 to choose one; without it they are off")
 	flag.Parse()
 
 	if flag.NArg() > 0 {
@@ -63,7 +65,22 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Failed to parse %s: %v\n", libraryProtoName, err)
 		os.Exit(1)
 	}
-	registerLibraryService(svr, libFile, newLibraryDemo(*rpID, strings.Split(*origins, ",")))
+	library := newLibraryDemo(*rpID, strings.Split(*origins, ","))
+	if *uploadPort >= 0 {
+		ul, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *uploadPort))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Failed to listen for uploads: %v\n", err)
+			os.Exit(1)
+		}
+		library.servePhotosAt(ul.Addr().String())
+		fmt.Printf("Taking uploads on %v\n", ul.Addr())
+		go func() {
+			err := http.Serve(ul, library)
+			fmt.Fprintf(os.Stderr, "Failed to serve uploads: %v\n", err)
+			os.Exit(1)
+		}()
+	}
+	registerLibraryService(svr, libFile, library)
 	resolver, err := newCombinedResolver(sourceinfo.GlobalFiles, pkFile, libFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to register the demo protos: %v\n", err)

@@ -32,6 +32,7 @@ type libraryClient struct {
 	now     time.Time // only changed between calls
 	token   string    // sent if set
 	trailer metadata.MD
+	demo    *libraryDemo
 }
 
 func newLibraryClient(t *testing.T) *libraryClient {
@@ -44,6 +45,7 @@ func newLibraryClient(t *testing.T) *libraryClient {
 	d := newLibraryDemo("localhost", []string{libraryOrigin})
 	d.now = func() time.Time { return c.now }
 	d.logf = t.Logf
+	c.demo = d
 
 	l := bufconn.Listen(1 << 20)
 	svr := grpc.NewServer()

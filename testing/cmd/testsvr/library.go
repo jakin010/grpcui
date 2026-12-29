@@ -144,11 +144,16 @@ type libraryDemo struct {
 	passes   map[string]deskPass // by token
 	holds    []*hold             // oldest first
 	loans    []*loan             // oldest first
+	photos   map[string]*photo   // see photos.go
+	photoKey []byte              // signs the addresses of uploads
+	photoURL string              // where uploads go; empty if they are off
 }
 
 func newLibraryDemo(rpID string, origins []string) *libraryDemo {
 	rp := newPasskeyDemo(rpID, origins)
 	rp.rpName = "grpcui demo library"
+	photoKey := make([]byte, 32)
+	_, _ = rand.Read(photoKey) // never fails
 	return &libraryDemo{
 		rp:       rp,
 		now:      time.Now,
@@ -157,6 +162,8 @@ func newLibraryDemo(rpID string, origins []string) *libraryDemo {
 		readers:  map[string]*reader{},
 		attempts: map[string]*keyAttempt{},
 		passes:   map[string]deskPass{},
+		photos:   map[string]*photo{},
+		photoKey: photoKey,
 	}
 }
 
@@ -189,6 +196,8 @@ func registerLibraryService(svr *grpc.Server, file protoreflect.FileDescriptor, 
 		"StartTapIn":   locked(d.startTapIn),
 		"FinishTapIn":  locked(d.finishTapIn),
 		"PayFine":      locked(d.payFine),
+		"StartPhoto":   locked(d.startPhoto),
+		"FinishPhoto":  locked(d.finishPhoto),
 		"PlaceHold":    withPass(d.placeHold),
 		"OpenLocker":   withPass(d.openLocker),
 		"ReturnBook":   withPass(d.returnBook),
@@ -203,6 +212,11 @@ func (d *libraryDemo) prune() {
 	for k, a := range d.attempts {
 		if now.After(a.expires) {
 			delete(d.attempts, k)
+		}
+	}
+	for id, p := range d.photos {
+		if now.After(p.expires.Add(photoTTL)) {
+			delete(d.photos, id)
 		}
 	}
 	for _, h := range slices.Clone(d.holds) {
