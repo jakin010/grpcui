@@ -25,12 +25,16 @@ type tools struct {
 	host    standalone.MCPHost
 	store   reader
 	prepare *preparer
+	library library
 	approve interface {
-		ask(ctx context.Context, call *preparedCall) (grant, error)
+		ask(ctx context.Context, req request) (grant, error)
 		refuse(ctx context.Context, err error) error
 		begin(ctx context.Context) (running context.Context, done func(), err error)
+		follow() (running context.Context, done func(), err error)
 		isPaused() bool
 	}
+	runs    *flowRuns
+	events  *events
 	run     *runner
 	answers interface {
 		get(historyID int64) (answer, bool)
@@ -55,6 +59,7 @@ func (t *tools) register(s *mcp.Server) {
 		Annotations: readOnly,
 		InputSchema: json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{
 			"query":{"type":"string","description":"Only methods whose full name contains this, in any case."},
+			"environment":{"type":"string","description":"Show the variables and access in this environment of your own."},
 			"limit":{"type":"integer","minimum":1,"maximum":500,"description":"Default 100."},
 			"offset":{"type":"integer","minimum":0}}}`),
 	}, t.listMethods)
@@ -78,7 +83,13 @@ func (t *tools) register(s *mcp.Server) {
 			"remove_headers":{"type":"array","items":{"type":"string"},"description":"Names of headers the user has set up that shouldn't be sent."},
 			"timeout_seconds":{"type":"number","exclusiveMinimum":0,"description":"Default 30, at most 120; for methods that stream responses 10 and 60."},
 			"max_messages":{"type":"integer","minimum":1,"description":"Stop a stream after this many responses. Default 20, at most 200."},
-			"expect_environment":{"type":"string","description":"Fail unless the user has this environment selected (\"\" for none). It doesn't select it."}}}`),
+			"expect_environment":{"type":"string","description":"Fail unless the user has this environment selected (\"\" for none). It doesn't select it."},
+			"environment":{"type":"string","description":"Use an environment of your own instead of the selected one. It is made if needed. Only you save variables in it."},
+			"save":{"type":"array","maxItems":20,"description":"Save values of a successful answer as variables in your environment, without having to see them. Needs environment.","items":{"type":"object","additionalProperties":false,"required":["variable"],"properties":{
+				"variable":{"type":"string"},
+				"from":{"type":"string","enum":["response","header","trailer"],"description":"Default response: the first message."},
+				"path":{"type":"string","description":"Such as session.tokens[0].value, with proto field names, or the header's name. Empty for the whole message."},
+				"secret":{"type":"boolean","description":"Hide the value from now on. Always so if the name suggests a credential."}}}}}}`),
 	}, t.invokeMethod)
 	addTool(t, s, &mcp.Tool{
 		Name:        "read_history",
@@ -89,6 +100,8 @@ func (t *tools) register(s *mcp.Server) {
 			"method":{"type":"string","description":"Only calls of this method."},
 			"limit":{"type":"integer","minimum":1,"maximum":50,"description":"Default 20."}}}`),
 	}, t.readHistory)
+	t.registerFlowTools(s)
+	t.registerLibraryTools(s)
 }
 
 // addTool adds a tool. This is the only way errors leave. Unexpected ones are
@@ -138,9 +151,10 @@ func streaming(md *desc.MethodDescriptor) string {
 }
 
 type listArgs struct {
-	Query  string `json:"query"`
-	Limit  int    `json:"limit"`
-	Offset int    `json:"offset"`
+	Query       string `json:"query"`
+	Environment string `json:"environment"`
+	Limit       int    `json:"limit"`
+	Offset      int    `json:"offset"`
 }
 
 type listedMethod struct {
@@ -156,7 +170,7 @@ type listedVariable struct {
 }
 
 func (t *tools) listMethods(ctx context.Context, _ *mcp.CallToolRequest, args listArgs) (any, error) {
-	s, err := t.prepare.snapshot(ctx)
+	s, err := t.snapshotFor(ctx, args.Environment)
 	if err != nil {
 		return nil, err
 	}
@@ -165,11 +179,17 @@ func (t *tools) listMethods(ctx context.Context, _ *mcp.CallToolRequest, args li
 		Target      string           `json:"target"`
 		Server      string           `json:"server"`
 		Environment *string          `json:"environment"`
+		Own         []string         `json:"your_environments"`
 		Methods     []listedMethod   `json:"methods"`
 		Total       int              `json:"total"`
 		Variables   []listedVariable `json:"variables"`
 		Generated   []string         `json:"generated"`
-	}{Target: t.host.Target, Server: state, Methods: []listedMethod{}, Variables: []listedVariable{}}
+	}{Target: t.host.Target, Server: state, Own: []string{}, Methods: []listedMethod{}, Variables: []listedVariable{}}
+	for _, env := range s.Environments {
+		if env.Source == storage.SourceAssistant {
+			out.Own = append(out.Own, env.Name)
+		}
+	}
 	for _, b := range reqvars.Builtins() {
 		out.Generated = append(out.Generated, "{{"+b+"}}")
 	}
@@ -231,17 +251,28 @@ func sessionClient(ss *mcp.ServerSession) string {
 	return strings.TrimSpace(name)
 }
 
-func (t *tools) invokeMethod(ctx context.Context, req *mcp.CallToolRequest, args invokeArgs) (any, error) {
+func (t *tools) invokeMethod(ctx context.Context, req *mcp.CallToolRequest, args invokeArgs) (_ any, err error) {
 	if t.approve.isPaused() {
 		return nil, errPaused
 	}
-	call, err := t.prepare.prepare(ctx, sessionClient(req.Session), args)
+	if err := checkSave(args); err != nil {
+		return nil, err
+	}
+	var env *storage.Environment
+	if args.Environment != "" {
+		var unused func()
+		if env, unused, err = t.ownEnvironment(ctx, args.Environment, len(args.Save) > 0); err != nil {
+			return nil, err
+		}
+		defer unused()
+	}
+	call, err := t.prepare.prepare(ctx, sessionClient(req.Session), args, env)
 	if errors.As(err, new(secretError)) {
 		return nil, t.approve.refuse(ctx, err)
 	} else if err != nil {
 		return nil, err
 	}
-	stop := reportProgress(ctx, req)
+	stop := reportProgress(ctx, req, waitingForUser)
 	g, err := t.approve.ask(ctx, call)
 	stop()
 	if err != nil {
@@ -252,13 +283,20 @@ func (t *tools) invokeMethod(ctx context.Context, req *mcp.CallToolRequest, args
 		return nil, err
 	}
 	defer done()
-	ans := t.run.run(running, call, g)
+	ans, res := t.run.run(running, call, g)
+	if len(call.save) > 0 {
+		ans.common.Saved, ans.common.NotSaved = t.saveValues(ctx, call, res)
+		// it may hold what was just saved
+		*ans = ans.redacted(t.redact)
+	}
 	return ans.reply(g.showValues), nil
 }
 
+const waitingForUser = "Waiting for the user to allow this in grpcui"
+
 // reportProgress tells the client, if it wants to know, that the call is
 // waiting, so that it doesn't give up.
-func reportProgress(ctx context.Context, req *mcp.CallToolRequest) (stop func()) {
+func reportProgress(ctx context.Context, req *mcp.CallToolRequest, message string) (stop func()) {
 	token := req.Params.GetProgressToken()
 	if token == nil {
 		return func() {}
@@ -275,7 +313,7 @@ func reportProgress(ctx context.Context, req *mcp.CallToolRequest) (stop func())
 				return
 			case <-tick.C:
 				_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
-					ProgressToken: token, Progress: float64(n), Message: "Waiting for the user to allow this call in grpcui",
+					ProgressToken: token, Progress: float64(n), Message: message,
 				})
 			}
 		}
@@ -311,6 +349,7 @@ type historyEntry struct {
 	Server        *string         `json:"server"`
 	EnvironmentID int64           `json:"environmentId"`
 	Environment   string          `json:"environment"`
+	Flow          string          `json:"flow"`
 	FailureStatus string          `json:"failureStatus"`
 	ResponseData  *struct {
 		Error *replyStatus `json:"error"`
@@ -322,6 +361,7 @@ type entryReply struct {
 	ID            int64             `json:"id"`
 	Method        string            `json:"method"`
 	By            string            `json:"by"`
+	Flow          string            `json:"flow,omitempty"`
 	Time          string            `json:"time"`
 	Environment   *string           `json:"environment"`
 	Status        *replyStatus      `json:"status"`
@@ -394,6 +434,7 @@ func (t *tools) describeEntry(h historyEntry, md *desc.MethodDescriptor, allowed
 	if h.Environment != "" {
 		e.Environment = &h.Environment
 	}
+	e.Flow = t.redact.String(h.Flow)
 	switch {
 	case h.ResponseData == nil:
 		e.Failed = t.redact.String(h.FailureStatus)
@@ -418,7 +459,7 @@ func (t *tools) describeEntry(h historyEntry, md *desc.MethodDescriptor, allowed
 	if mine {
 		e.By = "assistant"
 	}
-	if h.Template != nil && mine {
+	if h.Template != nil && mine && h.Flow == "" {
 		// as the assistant wrote it; redacting it would confirm guesses
 		e.Request = asMessages(md, h.Template)
 	} else if h.Template != nil && allowed {
@@ -472,7 +513,7 @@ func (s *snapshot) describeInherited(p *preparer, md *desc.MethodDescriptor) []i
 			out = append(out, inheritedHeader{Name: name, From: fromCommandLine, Variables: []string{}})
 		}
 	}
-	for _, h := range reqvars.Resolve(reqvars.Chain(s.defaults, s.scopes, service, method)) {
+	for _, h := range reqvars.Resolve(s.chain(service, method)) {
 		if fromCLI[strings.ToLower(h.Name)] {
 			continue
 		}

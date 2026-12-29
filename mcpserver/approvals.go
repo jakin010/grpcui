@@ -16,6 +16,8 @@ import (
 const (
 	maxWaiting = 5
 	maxRunning = 8
+	// maxFlowRuns counts those that wait for an answer too.
+	maxFlowRuns = 10
 	// pageGrace is how long a call waits for a page to be opened. A page
 	// that is reloaded is gone for a moment.
 	pageGrace = 5 * time.Second
@@ -40,7 +42,7 @@ const (
 
 var (
 	errPaused       = &toolError{"paused", "The user has paused the assistant in grpcui. Nothing was sent."}
-	errDenied       = &toolError{"denied", "The user denied this call. Nothing was sent. Don't try again unless the user asks you to."}
+	errDenied       = &toolError{"denied", "The user denied this. Nothing was sent. Don't try again unless the user asks you to."}
 	errBusy         = &toolError{"busy", "Too many calls are waiting or running. Nothing was sent. Wait for them to finish."}
 	errNotWaiting   = errors.New("This call is no longer waiting.") //nolint:staticcheck // shown to the user
 	errBadDecision  = errors.New("the decision must be once, always or deny")
@@ -52,6 +54,22 @@ var (
 type grant struct {
 	how        string
 	showValues bool
+}
+
+// request is something the user has to allow: a call, a run of a flow or an
+// import. It never changes.
+type request interface {
+	// covered reports whether the user already allowed this, and showsValues
+	// whether the assistant may then see values.
+	covered() bool
+	showsValues() bool
+	// rule returns what to store when the user always allows this, or false if
+	// they can't.
+	rule() (storage.Permission, bool)
+	// coveredBy reports whether a permission for the same thing covers this.
+	coveredBy(perm storage.Permission) bool
+	// describe fills in what the user is shown.
+	describe(v *approvalView)
 }
 
 // approvals keeps the calls that wait for the user.
@@ -72,13 +90,14 @@ type approvals struct {
 	waiting []*approval // oldest first
 	paused  bool
 	running map[*context.CancelCauseFunc]bool
-	changes chan struct{} // closed and replaced when a call ends or on pause
+	flows   map[*context.CancelCauseFunc]bool // runs of flows, also those that wait for an answer
+	changes chan struct{}                     // closed and replaced when a call ends or on pause
 }
 
 // approval is a call that waits for the user.
 type approval struct {
 	id                 string
-	call               *preparedCall
+	req                request
 	createdAt, expires time.Time
 	result             chan outcome // has room for the one result
 }
@@ -90,7 +109,7 @@ type outcome struct {
 
 func newApprovals(store permissionStore, target string, ev *events, opts Options) *approvals {
 	a := &approvals{store: store, target: target, events: ev, all: opts.AllowAll, timeout: opts.ApprovalTimeout, pageURL: opts.PageURL,
-		grace: pageGrace, running: map[*context.CancelCauseFunc]bool{}, changes: make(chan struct{})}
+		grace: pageGrace, running: map[*context.CancelCauseFunc]bool{}, flows: map[*context.CancelCauseFunc]bool{}, changes: make(chan struct{})}
 	if a.timeout <= 0 {
 		a.timeout = defaultApprovalTimeout
 	}
@@ -124,17 +143,17 @@ func (a *approvals) refuse(ctx context.Context, err error) error {
 }
 
 // ask returns once the user allowed the call, or an error if they didn't.
-func (a *approvals) ask(ctx context.Context, call *preparedCall) (grant, error) {
+func (a *approvals) ask(ctx context.Context, req request) (grant, error) {
 	if a.all {
 		return grant{approvedAll, true}, nil
 	}
-	if call.covered() {
-		return grant{approvedByRule, call.permission.ShowValues}, nil
+	if req.covered() {
+		return grant{approvedByRule, req.showsValues()}, nil
 	}
 	id := make([]byte, 16)
 	_, _ = rand.Read(id) // never fails
 	now := time.Now()
-	ap := &approval{id: hex.EncodeToString(id), call: call, createdAt: now, expires: now.Add(a.timeout), result: make(chan outcome, 1)}
+	ap := &approval{id: hex.EncodeToString(id), req: req, createdAt: now, expires: now.Add(a.timeout), result: make(chan outcome, 1)}
 
 	a.mu.Lock()
 	if err := a.canStart(len(a.waiting) >= maxWaiting); err != nil {
@@ -267,6 +286,24 @@ func (a *approvals) begin(ctx context.Context) (running context.Context, done fu
 	}, nil
 }
 
+// follow returns a context for a run of a flow, which is cancelled when the
+// user pauses the assistant. done must be called after the run.
+func (a *approvals) follow() (running context.Context, done func(), err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.canStart(len(a.flows) >= maxFlowRuns); err != nil {
+		return nil, nil, err
+	}
+	running, cancel := context.WithCancelCause(context.Background())
+	a.flows[&cancel] = true
+	return running, func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		delete(a.flows, &cancel)
+		cancel(nil)
+	}, nil
+}
+
 // The methods below are for the web UI only.
 
 // answer allows or denies a waiting call.
@@ -301,11 +338,12 @@ func (a *approvals) answerLocked(ctx context.Context, id, decision string, showV
 		// permission was stored. If that fails, it keeps waiting.
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		c := ap.call
-		perm, err := a.store.Allow(ctx, storage.Permission{
-			Target: a.target, EnvironmentID: c.environmentID, Environment: c.environment,
-			Service: c.service, Method: c.method, ShowValues: showValues, Uses: c.uses,
-		})
+		rule, ok := ap.req.rule()
+		if !ok {
+			return errBadDecision
+		}
+		rule.Target, rule.ShowValues = a.target, showValues
+		perm, err := a.store.Allow(ctx, rule)
 		if err != nil {
 			return err
 		}
@@ -313,12 +351,11 @@ func (a *approvals) answerLocked(ctx context.Context, id, decision string, showV
 		ap.result <- outcome{grant: grant{approvedAlways, showValues}}
 		// others that it covers don't need an answer anymore
 		for _, other := range slices.Clone(a.waiting) {
-			o := *other.call
-			if o.service != perm.Service || o.method != perm.Method || o.environmentID != perm.EnvironmentID || o.environment != perm.Environment {
+			o, ok := other.req.rule()
+			if !ok || o.Service != perm.Service || o.Method != perm.Method || o.EnvironmentID != perm.EnvironmentID || o.Environment != perm.Environment {
 				continue
 			}
-			o.permission = &perm
-			if o.covered() {
+			if other.req.coveredBy(perm) {
 				a.takeLocked(other)
 				other.result <- outcome{grant: grant{approvedByRule, perm.ShowValues}}
 			}
@@ -355,6 +392,9 @@ func (a *approvals) endAll(why error) {
 	a.waiting = nil
 	a.changedCalls()
 	for cancel := range a.running {
+		(*cancel)(why)
+	}
+	for cancel := range a.flows {
 		(*cancel)(why)
 	}
 }

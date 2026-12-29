@@ -13,6 +13,7 @@ const (
 	topicState    = "state"
 	topicHistory  = "history"
 	topicSettings = "settings"
+	topicLibrary  = "library"
 	topicReplaced = "replaced"
 	topicPing     = "ping"
 )

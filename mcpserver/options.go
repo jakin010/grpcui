@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/fullstorydev/grpcui/internal/webauthn"
 	"github.com/fullstorydev/grpcui/storage"
 )
 
@@ -49,6 +50,7 @@ const defaultApprovalTimeout = 2 * time.Minute
 // reader is the part of the store that tools use. It can't grant anything.
 type reader interface {
 	CallContext(ctx context.Context, serverID string) (*storage.CallContext, error)
+	CallContextIn(ctx context.Context, serverID string, environmentID int64) (*storage.CallContext, error)
 	History(ctx context.Context, target string, q storage.HistoryQuery) ([]json.RawMessage, error)
 	Permissions(ctx context.Context, target string) ([]storage.Permission, error)
 }
@@ -63,4 +65,26 @@ type permissionStore interface {
 // recorder is the part of the store that keeps calls.
 type recorder interface {
 	AddAssistantCall(ctx context.Context, target string, item json.RawMessage) (int64, error)
+}
+
+// library is the part of the store with flows, saved requests, passkeys and
+// the assistant's own environments.
+type library interface {
+	Flows(ctx context.Context) ([]storage.PasskeyFlow, []storage.RPCFlow, error)
+	ImportFlows(ctx context.Context, in storage.FlowImport, dryRun bool, expect []storage.ImportedFlow) ([]storage.ImportedFlow, error)
+	SavedRequests(ctx context.Context) ([]storage.SavedRequest, error)
+	SaveRequest(ctx context.Context, raw json.RawMessage) (status string, err error)
+
+	Passkeys(ctx context.Context) ([]storage.Passkey, error)
+	CreatePasskey(ctx context.Context, opts webauthn.CreationOptions, origin string) (storage.Passkey, json.RawMessage, error)
+	SignWithPasskey(ctx context.Context, opts webauthn.RequestOptions, origin string, id int64) (storage.Passkey, json.RawMessage, error)
+	ConfirmPasskey(ctx context.Context, id int64) (bool, error)
+	DiscardPasskey(ctx context.Context, id int64) error
+
+	AssistantEnvironment(ctx context.Context, name string, create bool) (env storage.Environment, created bool, err error)
+	CheckAssistantEnvironment(ctx context.Context, id int64) error
+	RemoveUnusedEnvironment(ctx context.Context, id int64) error
+	SetAssistantVariable(ctx context.Context, environmentID int64, name, value string, secret bool) error
+	RemoveAssistantVariable(ctx context.Context, environmentID int64, name string, uses func(header string) bool) (bool, error)
+	SetAssistantHeader(ctx context.Context, environmentID int64, name, value string) error
 }

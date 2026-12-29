@@ -44,8 +44,14 @@ func newUI(host standalone.MCPHost, store reader, a *approvals, ans *answers, ev
 	return &u.mux
 }
 
+// approvalView is what the user is shown. Kind says which of the fields it
+// has: those of a call, Flow or Import.
 type approvalView struct {
 	ID               string       `json:"id"`
+	Kind             string       `json:"kind"` // "call", "flow" or "import"
+	Flow             *flowView    `json:"flow,omitempty"`
+	Import           []importView `json:"import,omitempty"`
+	Saves            []saveView   `json:"saves,omitempty"`
 	CreatedAt        string       `json:"createdAt"`
 	ExpiresAt        string       `json:"expiresAt"`
 	Client           string       `json:"client"`
@@ -78,25 +84,28 @@ func (u *ui) getState(w http.ResponseWriter, r *http.Request) {
 	}
 	views := []approvalView{}
 	for _, ap := range waiting {
-		c := ap.call
-		v := approvalView{
-			ID: ap.id, CreatedAt: ap.createdAt.UTC().Format(timeFormat), ExpiresAt: ap.expires.UTC().Format(timeFormat),
-			Client: c.client, Server: u.host.ServerID, EnvironmentID: c.environmentID, Environment: c.environment,
-			Service: c.service, Method: c.method, Streaming: streaming(c.md),
-			Messages: []string{}, Headers: c.headers, RemovedHeaders: slices.Concat([]string{}, c.removed),
-			Uses: slices.Concat([]string{}, c.uses), NewUses: c.newUses(), Known: c.permission != nil,
-			CredentialFields: credentialFields(c.md.GetOutputType()),
-			TimeoutSeconds:   c.limits.Duration.Seconds(), MaxMessages: c.limits.Messages,
-		}
-		if c.permission != nil {
-			v.ShowValues = c.permission.ShowValues
-		}
-		for _, m := range c.shown {
-			v.Messages = append(v.Messages, indent(m))
-		}
+		v := approvalView{ID: ap.id, CreatedAt: ap.createdAt.UTC().Format(timeFormat), ExpiresAt: ap.expires.UTC().Format(timeFormat),
+			Server: u.host.ServerID}
+		ap.req.describe(&v)
 		views = append(views, v)
 	}
 	writeJSON(w, map[string]any{"paused": paused, "allowAll": u.allowAll, "clients": u.clients(), "approvals": views, "permissions": perms})
+}
+
+func (c *preparedCall) describe(v *approvalView) {
+	v.Kind = "call"
+	v.Client, v.EnvironmentID, v.Environment = c.client, c.environmentID, c.environment
+	v.Service, v.Method, v.Streaming = c.service, c.method, streaming(c.md)
+	v.Messages, v.Headers, v.RemovedHeaders = []string{}, c.headers, slices.Concat([]string{}, c.removed)
+	v.Uses, v.NewUses, v.Known, v.ShowValues = slices.Concat([]string{}, c.uses), c.newUses(), c.permission != nil, c.showsValues()
+	v.CredentialFields = credentialFields(c.md.GetOutputType())
+	v.TimeoutSeconds, v.MaxMessages = c.limits.Duration.Seconds(), c.limits.Messages
+	for _, m := range c.shown {
+		v.Messages = append(v.Messages, indent(m))
+	}
+	for _, s := range c.save {
+		v.Saves = append(v.Saves, saveView{Variable: s.Variable, From: s.from(), Path: s.Path})
+	}
 }
 
 func (u *ui) postAnswer(w http.ResponseWriter, r *http.Request) {
@@ -235,4 +244,11 @@ func writeDone(w http.ResponseWriter, found bool, err error, notFound string) {
 func uiError(w http.ResponseWriter, err error) {
 	internal.LogErrorf("assistant: %v", err)
 	http.Error(w, "grpcui couldn't do this: "+err.Error(), http.StatusInternalServerError)
+}
+
+// saveView is a value of the answer that the assistant saves in a variable.
+type saveView struct {
+	Variable string `json:"variable"`
+	From     string `json:"from"`
+	Path     string `json:"path"`
 }

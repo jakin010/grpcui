@@ -31,17 +31,29 @@ type answer struct {
 }
 
 type replyCommon struct {
-	HistoryID     int64    `json:"history_id,omitempty"`
-	Method        string   `json:"method"`
-	Environment   *string  `json:"environment"`
-	Status        any      `json:"status"`
-	DurationMS    float64  `json:"duration_ms"`
-	ResponseCount int      `json:"response_count"`
-	Undecodable   int      `json:"undecodable_responses,omitempty"`
-	CutOff        *cutOff  `json:"cut_off,omitempty"`
-	LimitsNote    string   `json:"limits_note,omitempty"`
-	InvalidFields []string `json:"invalid_fields,omitempty"`
-	ValuesHidden  bool     `json:"values_hidden"`
+	HistoryID     int64        `json:"history_id,omitempty"`
+	Method        string       `json:"method"`
+	Environment   *string      `json:"environment"`
+	Status        any          `json:"status"`
+	DurationMS    float64      `json:"duration_ms"`
+	ResponseCount int          `json:"response_count"`
+	Undecodable   int          `json:"undecodable_responses,omitempty"`
+	CutOff        *cutOff      `json:"cut_off,omitempty"`
+	LimitsNote    string       `json:"limits_note,omitempty"`
+	InvalidFields []string     `json:"invalid_fields,omitempty"`
+	Saved         []savedValue `json:"saved,omitempty"`
+	NotSaved      []notSaved   `json:"not_saved,omitempty"`
+	ValuesHidden  bool         `json:"values_hidden"`
+}
+
+type savedValue struct {
+	Variable string `json:"variable"`
+	Secret   bool   `json:"secret"`
+}
+
+type notSaved struct {
+	Variable string `json:"variable"`
+	Reason   string `json:"reason"`
 }
 
 type cutOff struct {
@@ -158,9 +170,10 @@ type runner struct {
 	answers *answers
 }
 
-// run sends the call and returns its answer. Nothing else gets to see the
-// result before it is redacted here.
-func (r *runner) run(ctx context.Context, call *preparedCall, g grant) *answer {
+// run sends the call and returns its answer, which is redacted. The result
+// isn't: it is only for saving variables and for going on with a flow, and must
+// not reach the assistant.
+func (r *runner) run(ctx context.Context, call *preparedCall, g grant) (*answer, *grpcui.InvocationResult) {
 	for _, hide := range call.hide {
 		hide()
 	}
@@ -202,12 +215,12 @@ func (r *runner) run(ctx context.Context, call *preparedCall, g grant) *answer {
 	id, err := r.store.AddAssistantCall(ctx, r.host.Target, historyItem(r.host, call, g, start, ans))
 	if err != nil {
 		internal.LogErrorf("failed to store the assistant's call in history: %v", err)
-		return ans
+		return ans, res
 	}
 	ans.historyID = id
 	kept := *ans // the caller's isn't shared with other goroutines
 	r.answers.add(&kept)
-	return ans
+	return ans, res
 }
 
 func (r *runner) names(headers []grpcui.Header) []string {
@@ -287,6 +300,7 @@ func historyItem(host standalone.MCPHost, call *preparedCall, g grant, start tim
 		"environmentId": call.environmentID,
 		"environment":   call.environment,
 		"client":        call.client,
+		"flow":          call.flow,
 		"approval":      g.how,
 		"responseData":  response,
 	})

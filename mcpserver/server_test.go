@@ -796,11 +796,12 @@ func TestMCPCantGrant(t *testing.T) {
 		names = append(names, tool.Name)
 	}
 	slices.Sort(names)
-	if s := strings.Join(names, " "); s != "describe_method invoke_method list_methods read_history" {
+	if s := strings.Join(names, " "); s != "continue_flow describe_method export_flows import_flows invoke_method list_flows list_methods list_passkeys list_saved read_history remove_variable run_flow save_request set_variable" {
 		t.Errorf("tools: %s", s)
 	}
 	for _, n := range names {
-		for _, args := range []string{`{}`, `{"method":"t.S/Get"}`, `{"method":"t.S/Get","decision":"always"}`, `{"method":"assistant_permissions","id":1}`} {
+		for _, args := range []string{`{}`, `{"method":"t.S/Get"}`, `{"method":"t.S/Get","decision":"always"}`, `{"method":"assistant_permissions","id":1}`,
+			`{"flow":"x"}`, `{"environment":"x","name":"a","value":"b"}`, `{"data":{"rpcFlows":[{"name":"x","flow":{"steps":[{"type":"input","var":"a"}]}}]}}`, `{"name":"x","method":"t.S/Get"}`} {
 			call(context.Background(), cs, n, args)
 		}
 	}

@@ -246,6 +246,13 @@ func Handler(ch grpcdynamic.Channel, target string, methods []*desc.MethodDescri
 			serverID = target
 		}
 		var assistantHandler http.Handler
+		var reloadForMCP func(ctx context.Context) error
+		if uiOpts.reloadSchema != nil {
+			reloadForMCP = func(ctx context.Context) error {
+				_, err := reload(ctx)
+				return err
+			}
+		}
 		mcpHandler, assistantHandler = uiOpts.mcp.Attach(MCPHost{
 			Target:   target,
 			ServerID: serverID,
@@ -255,6 +262,7 @@ func Handler(ch grpcdynamic.Channel, target string, methods []*desc.MethodDescri
 				st := status.Load()
 				return st.state, st.err
 			},
+			Reload:          reloadForMCP,
 			DefaultMetadata: uiOpts.defaultMetadata,
 			InvokeOptions:   invokeOpts,
 		})

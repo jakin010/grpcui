@@ -1,6 +1,7 @@
 package standalone
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/jhump/protoreflect/desc"
@@ -21,7 +22,10 @@ type MCPHost struct {
 	Methods func() []*desc.MethodDescriptor
 	// ServerState returns whether the gRPC server is "up", "down" or
 	// "unknown", and if it is down, why.
-	ServerState     func() (state, err string)
+	ServerState func() (state, err string)
+	// Reload loads the schema again, like the button in the web UI. It is nil
+	// if that isn't possible.
+	Reload          func(ctx context.Context) error
 	DefaultMetadata []string
 	InvokeOptions   grpcui.InvokeOptions
 }

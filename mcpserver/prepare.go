@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -42,6 +43,18 @@ type invokeArgs struct {
 	TimeoutSeconds    float64           `json:"timeout_seconds"`
 	MaxMessages       int               `json:"max_messages"`
 	ExpectEnvironment *string           `json:"expect_environment"`
+	// Environment is one of the assistant's own, to use instead of the
+	// selected one.
+	Environment string    `json:"environment"`
+	Save        []saveArg `json:"save"`
+}
+
+// saveArg is a value of the answer to save in a variable.
+type saveArg struct {
+	Variable string `json:"variable"`
+	From     string `json:"from"` // "response", "header" or "trailer"
+	Path     string `json:"path"`
+	Secret   bool   `json:"secret"`
 }
 
 // preparedCall is a call that only needs the user's permission. It never
@@ -66,6 +79,13 @@ type preparedCall struct {
 	permission *storage.Permission // for this method and environment, or nil
 	limits     grpcui.InvocationLimits
 	limitsNote string
+
+	save []saveArg
+	// flow is the name of the flow that makes the call, if one does.
+	flow string
+	// missing are variables that aren't defined. Only calls of flows are sent
+	// with some.
+	missing []string
 }
 
 // callHeader is a header that is sent, for the user to see.
@@ -84,6 +104,8 @@ const maxUses = 100
 const (
 	fromAssistant   = "assistant"
 	fromCommandLine = "command line"
+	fromFlow        = "flow"
+	fromEnvironment = "environment"
 )
 
 func (c *preparedCall) fullName() string { return c.service + "/" + c.method }
@@ -102,6 +124,19 @@ func (c *preparedCall) newUses() []string {
 // covered reports whether the user already allowed calls like this one.
 func (c *preparedCall) covered() bool {
 	return c.permission != nil && len(c.newUses()) == 0
+}
+
+func (c *preparedCall) showsValues() bool { return c.permission != nil && c.permission.ShowValues }
+
+func (c *preparedCall) rule() (storage.Permission, bool) {
+	return storage.Permission{EnvironmentID: c.environmentID, Environment: c.environment,
+		Service: c.service, Method: c.method, Uses: c.uses}, true
+}
+
+func (c *preparedCall) coveredBy(perm storage.Permission) bool {
+	with := *c
+	with.permission = &perm
+	return with.covered()
 }
 
 // preparer turns arguments into calls.
@@ -164,6 +199,16 @@ type snapshot struct {
 	scopes map[string][]reqvars.Row
 	// defaults are the headers of -default-header.
 	defaults []reqvars.Row
+	// own are the headers of the assistant's environment and of the flow run.
+	own []reqvars.Row
+	run reqvars.Vars // of the flow run
+}
+
+// chain returns the headers that a method inherits; see reqvars.Chain.
+func (s *snapshot) chain(service, method string) []reqvars.Layer {
+	layers := reqvars.Chain(s.defaults, s.scopes, service, method)
+	i := 1 + slices.IndexFunc(layers, func(l reqvars.Layer) bool { return l.Source == "global" })
+	return slices.Insert(layers, i, reqvars.Layer{Source: fromEnvironment, Rows: s.own})
 }
 
 func (s *snapshot) environment() (id int64, name string) {
@@ -187,6 +232,20 @@ func (p *preparer) snapshot(ctx context.Context) (*snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
+	return p.newSnapshot(cc), nil
+}
+
+// snapshotIn is snapshot with the given environment (0 for none) instead of
+// the selected one.
+func (p *preparer) snapshotIn(ctx context.Context, environmentID int64) (*snapshot, error) {
+	cc, err := p.store.CallContextIn(ctx, p.host.ServerID, environmentID)
+	if err != nil {
+		return nil, err
+	}
+	return p.newSnapshot(cc), nil
+}
+
+func (p *preparer) newSnapshot(cc *storage.CallContext) *snapshot {
 	s := &snapshot{CallContext: cc, secret: map[string]bool{}, scopes: map[string][]reqvars.Row{}}
 	inHeader := func(name, value string) {
 		if sensitive(name) {
@@ -207,6 +266,12 @@ func (p *preparer) snapshot(ctx context.Context) (*snapshot, error) {
 		}
 	}
 	for _, env := range cc.Environments {
+		for _, r := range env.Headers {
+			inHeader(r.Name, r.Value)
+			if cc.Environment != nil && env.ID == cc.Environment.ID {
+				s.own = append(s.own, reqvars.Row(r))
+			}
+		}
 		for _, v := range env.Vars {
 			if v.Secret || sensitive(v.Name) {
 				s.secret[v.Name] = true
@@ -231,7 +296,7 @@ func (p *preparer) snapshot(ctx context.Context) (*snapshot, error) {
 			addSensitiveHeader(p.redact, r.Name, r.Value)
 		}
 	}
-	return s, nil
+	return s
 }
 
 func (s *snapshot) vars() reqvars.Vars {
@@ -242,10 +307,12 @@ func (s *snapshot) vars() reqvars.Vars {
 		}
 		return out
 	}
-	if s.Environment == nil {
-		return reqvars.Merge(named(s.Globals))
+	vars := reqvars.Merge(named(s.Globals))
+	if s.Environment != nil {
+		vars = reqvars.Merge(named(s.Globals), named(*s.Environment))
 	}
-	return reqvars.Merge(named(s.Globals), named(*s.Environment))
+	maps.Copy(vars, s.run)
+	return vars
 }
 
 func splitMethod(md *desc.MethodDescriptor) (service, method string) {
@@ -314,30 +381,57 @@ func distance(a, b string) int {
 	return row[len(b)]
 }
 
-// prepare checks a call and works out everything about it. The user isn't
-// asked about a call that can't be sent.
-func (p *preparer) prepare(ctx context.Context, client string, args invokeArgs) (*preparedCall, error) {
+// checkServer returns an error if the server is known to be down.
+func (p *preparer) checkServer() error {
 	if state, reason := p.host.ServerState(); state == "down" {
-		return nil, toolErrorf("server_down", "The gRPC server %s can't be reached: %s. grpcui keeps checking; try again later.",
+		return toolErrorf("server_down", "The gRPC server %s can't be reached: %s. grpcui keeps checking; try again later.",
 			p.host.Target, p.redact.String(strings.TrimSuffix(reason, ".")))
+	}
+	return nil
+}
+
+// prepare checks a call and works out everything about it. The user isn't
+// asked about a call that can't be sent. The call is made in the selected
+// environment, or in env if it isn't nil.
+func (p *preparer) prepare(ctx context.Context, client string, args invokeArgs, env *storage.Environment) (*preparedCall, error) {
+	if err := p.checkServer(); err != nil {
+		return nil, err
 	}
 	md, err := p.findMethod(args.Method)
 	if err != nil {
 		return nil, err
 	}
-	s, err := p.snapshot(ctx)
+	var s *snapshot
+	if env != nil {
+		s, err = p.snapshotIn(ctx, env.ID)
+	} else {
+		s, err = p.snapshot(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}
-	call := &preparedCall{client: client, md: md, ownHeaders: args.Headers}
-	call.service, call.method = splitMethod(md)
-	call.environmentID, call.environment = s.environment()
+	call := &preparedCall{client: client, md: md, save: args.Save}
+	_, call.environment = s.environment()
 	if want := args.ExpectEnvironment; want != nil && *want != call.environment {
 		wanted := "none"
 		if *want != "" {
 			wanted = brief(*want)
 		}
 		return nil, toolErrorf("environment_mismatch", "The user has %s selected, not %s. Nothing was sent.", s.environmentLabel(), wanted)
+	}
+	return call, p.build(s, call, args)
+}
+
+// build fills in a call that has its client and method descriptor.
+func (p *preparer) build(s *snapshot, call *preparedCall, args invokeArgs) error {
+	md := call.md
+	call.ownHeaders = args.Headers
+	call.service, call.method = splitMethod(md)
+	call.environmentID, call.environment = s.environment()
+	// headers that a flow sets are not known to the assistant, unlike its own
+	ownSource := fromAssistant
+	if call.flow != "" {
+		ownSource = fromFlow
 	}
 	vars := s.vars()
 	input := md.GetInputType().GetFullyQualifiedName()
@@ -386,7 +480,7 @@ func (p *preparer) prepare(ctx context.Context, client string, args invokeArgs) 
 	for _, name := range args.RemoveHeaders {
 		skip[reqvars.HeaderKey(name)] = true
 	}
-	for _, h := range reqvars.Resolve(reqvars.Chain(s.defaults, s.scopes, call.service, call.method)) {
+	for _, h := range reqvars.Resolve(s.chain(call.service, call.method)) {
 		if name := reqvars.HeaderKey(h.Name); skip[name] {
 			skip[name] = false // once is enough
 			call.removed = append(call.removed, name)
@@ -396,13 +490,15 @@ func (p *preparer) prepare(ctx context.Context, client string, args invokeArgs) 
 	own := make([]reqvars.Row, len(args.Headers))
 	for i, h := range args.Headers {
 		if reqvars.HeaderKey(h.Name) == "" {
-			return nil, toolErrorf("invalid_request", "A header has no name.")
+			return toolErrorf("invalid_request", "A header has no name.")
 		}
 		own[i] = reqvars.Row{Name: h.Name, Value: h.Value, Enabled: true}
-		uses = append(uses, "header:"+reqvars.HeaderKey(h.Name))
+		if ownSource == fromAssistant {
+			uses = append(uses, "header:"+reqvars.HeaderKey(h.Name))
+		}
 	}
-	layers := append(reqvars.Chain(s.defaults, s.scopes, call.service, call.method),
-		reqvars.Skip(call.removed), reqvars.Layer{Source: fromAssistant, Rows: own})
+	layers := append(s.chain(call.service, call.method),
+		reqvars.Skip(call.removed), reqvars.Layer{Source: ownSource, Rows: own})
 	// gRPC ignores these, so the user shouldn't see them as sent
 	resolved := slices.DeleteFunc(reqvars.Resolve(layers), func(h reqvars.Header) bool {
 		return h.Source != fromAssistant && grpcui.ReservedHeader(h.Name)
@@ -435,9 +531,12 @@ func (p *preparer) prepare(ctx context.Context, client string, args invokeArgs) 
 		}
 	}
 	// Errors that don't depend on values come first.
+	slices.Sort(missing)
+	missing = slices.Compact(missing)
+	if call.flow != "" {
+		call.missing, missing = missing, nil
+	}
 	if len(missing) > 0 {
-		slices.Sort(missing)
-		missing = slices.Compact(missing)
 		more := len(missing) - 10
 		missing = missing[:min(len(missing), 10)]
 		for i, n := range missing {
@@ -454,32 +553,33 @@ func (p *preparer) prepare(ctx context.Context, client string, args invokeArgs) 
 		if more > 0 {
 			names += fmt.Sprintf(" and %d more", more)
 		}
-		return nil, toolErrorf("unknown_variable", "%s %s defined in %s. Use list_methods to see the variables, or ask the user to add what is missing.",
+		return toolErrorf("unknown_variable", "%s %s defined in %s. Use list_methods to see the variables, or ask the user to add what is missing.",
 			names, verb, where)
 	}
 	slices.Sort(uses)
 	call.uses = slices.Compact(uses)
 	if len(call.uses) > maxUses {
-		return nil, toolErrorf("invalid_request", "The request uses secrets and headers in %d places. At most %d are allowed.", len(call.uses), maxUses)
+		return toolErrorf("invalid_request", "The request uses secrets and headers in %d places. At most %d are allowed.", len(call.uses), maxUses)
 	}
+	var err error
 	call.inv, err = grpcui.NewInvocation(md, sent, sentHeaders, p.host.InvokeOptions)
 	if he := (*grpcui.HeaderError)(nil); errors.As(err, &he) {
 		h := resolved[he.Index]
 		if h.Source != fromAssistant {
-			return nil, toolErrorf("invalid_request", "The header %q (from %s) %s.", p.redact.String(h.Name), h.Source, he.Problem)
+			return toolErrorf("invalid_request", "The header %q (from %s) %s.", p.redact.String(h.Name), h.Source, he.Problem)
 		}
 		e := toolErrorf("invalid_request", "The header %s %s.", brief(h.Name), he.Problem)
 		if len(vars.Text(h.Name).Secrets) > 0 || len(vars.Text(h.Value).Secrets) > 0 {
-			return nil, secretError{e}
+			return secretError{e}
 		}
-		return nil, e
+		return e
 	} else if badMessage != nil {
-		return nil, invalid(badMessage)
+		return invalid(badMessage)
 	} else if err != nil {
-		return nil, invalid(err)
+		return invalid(err)
 	}
 	if call.headers, err = p.headersToShow(call.inv, sentHeaders, shownHeaders); err != nil {
-		return nil, err
+		return err
 	}
 
 	for _, perm := range s.Permissions {
@@ -488,7 +588,7 @@ func (p *preparer) prepare(ctx context.Context, client string, args invokeArgs) 
 		}
 	}
 	p.setLimits(call, args)
-	return call, nil
+	return nil
 }
 
 // hideHeader makes the redactor know the whole value of a header that holds a
