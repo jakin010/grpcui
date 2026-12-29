@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/fullstorydev/grpcui"
+	"github.com/fullstorydev/grpcui/storage"
 )
 
 const (
@@ -84,6 +85,30 @@ func (r *redactor) addResponse(value, label string) {
 	}
 	if clean != value {
 		r.learn(clean, label)
+	}
+}
+
+// addTyped adds a secret that the assistant wrote. It knows the value, so this
+// is only to keep it out of sight. It hides no part of a longer text: what is
+// left could be the rest of an unknown token, and what changes could show
+// something about hidden text.
+func (r *redactor) addTyped(value, label string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.whole[value]; !ok && value != "" {
+		r.whole[value] = label
+	}
+}
+
+// addVariable adds the value of a variable of the assistant by its origin.
+func (r *redactor) addVariable(value, label, origin string) {
+	switch origin {
+	case storage.OriginAssistant:
+		r.addTyped(value, label)
+	case storage.OriginMixed:
+		r.addAnswer(value, label)
+	default:
+		r.addResponse(value, label)
 	}
 }
 

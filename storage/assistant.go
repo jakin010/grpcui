@@ -141,20 +141,20 @@ func (s *Store) changeAssistantEnvironment(ctx context.Context, id int64, change
 
 // SetAssistantVariable sets a variable in an environment of the assistant.
 // One that is secret stays so.
-func (s *Store) SetAssistantVariable(ctx context.Context, environmentID int64, name, value string, secret, fromAnswer bool) error {
+func (s *Store) SetAssistantVariable(ctx context.Context, environmentID int64, name, value string, secret bool, origin string) error {
 	if name = strings.TrimSpace(name); name == "" || strings.ContainsAny(name, "{} \t\r\n") {
 		return fmt.Errorf("%q isn't a name for a variable", name)
 	}
 	return s.changeAssistantEnvironment(ctx, environmentID, func(env *Environment) error {
 		if i := slices.IndexFunc(env.Vars, func(v Variable) bool { return v.Name == name }); i >= 0 {
 			v := &env.Vars[i]
-			v.Value, v.Enabled, v.Secret, v.FromAnswer = value, true, v.Secret || secret, fromAnswer
+			v.Value, v.Enabled, v.Secret, v.Origin = value, true, v.Secret || secret, origin
 			return nil
 		}
 		if len(env.Vars) >= maxAssistantVars {
 			return errors.New("the environment has too many variables")
 		}
-		env.Vars = append(env.Vars, Variable{Name: name, Value: value, Enabled: true, Secret: secret, FromAnswer: fromAnswer})
+		env.Vars = append(env.Vars, Variable{Name: name, Value: value, Enabled: true, Secret: secret, Origin: origin})
 		return nil
 	})
 }

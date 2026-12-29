@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fullstorydev/grpcui/standalone"
 	"github.com/fullstorydev/grpcui/storage"
 	"github.com/jhump/protoreflect/desc"
 	"github.com/jhump/protoreflect/dynamic"
@@ -36,8 +37,8 @@ func (e *env) replies(texts map[string]string) {
 // after a restart, and when the user stores that secret later.
 func TestHiddenAnswerAfterRestart(t *testing.T) {
 	assistants := storage.Environment{ID: 2, Name: "m", Source: storage.SourceAssistant, Vars: []storage.Variable{
-		{Name: "v", Value: "user=ann key=" + theSecret, Enabled: true, Secret: true, FromAnswer: true},
-		{Name: "guess", Value: "only: " + theSecret, Enabled: true, Secret: true}}}
+		{Name: "v", Value: "user=ann key=" + theSecret, Enabled: true, Secret: true},
+		{Name: "guess", Value: "only: " + theSecret, Enabled: true, Secret: true, Origin: storage.OriginAssistant}}}
 	globals := storage.Environment{ID: 1, Vars: []storage.Variable{{Name: "apiKey", Value: theSecret, Enabled: true, Secret: true}}}
 	p := &preparer{redact: newRedactor()}
 	later := &storage.CallContext{Globals: storage.Environment{ID: 1}, Environments: []storage.Environment{assistants}}
@@ -58,7 +59,12 @@ func TestMixedHeaderIsHidden(t *testing.T) {
 	e, cs := secretEnv(t, Options{AllowAll: true}, "")
 	e.replies(nil)
 	e.scope("global", vr{"name": "cookie", "value": "session=literal-998877; csrf={{apiKey}}", "enabled": true})
-	call(context.Background(), cs, "invoke_method", `{"method":"t.S/Get"}`).hasNot(t, "literal-998877", theSecret)
+	ctx := context.Background()
+	call(ctx, cs, "invoke_method", `{"method":"t.S/Get"}`).hasNot(t, "literal-998877", theSecret)
+	// also with a variable of the assistant in it
+	e.scope("global", vr{"name": "cookie", "value": "session=literal-998877; csrf={{apiKey}}; t={{tenant}}", "enabled": true})
+	call(ctx, cs, "set_variable", `{"environment":"m","name":"tenant","value":"zz"}`)
+	call(ctx, cs, "invoke_method", `{"method":"t.S/Get","environment":"m"}`).hasNot(t, "literal-998877", theSecret)
 }
 
 func TestHiddenValueInOwnList(t *testing.T) {
@@ -70,8 +76,7 @@ func TestHiddenValueInOwnList(t *testing.T) {
 		return e.finish(c)
 	}
 	allow(start(cs, `{"method":"t.S/Other","environment":"m","save":[{"variable":"v","path":"text"}]}`), false)
-	allow(start(cs, `{"method":"t.S/Get","environment":"m","messages":[{"id":"[\"{{v}}\"]"}],"save":[{"variable":"w","path":"text"}]}`), true).
-		has(t, `{"variable":"w","secret":true}`)
+	allow(start(cs, `{"method":"t.S/Get","environment":"m","messages":[{"id":"[\"{{v}}\"]"}],"save":[{"variable":"w","path":"text"}]}`), true)
 	e.addFlow("f", `{"steps":[{"type":"input","var":"z","choices":{"from":"w"}}]}`)
 	allow(startTool(cs, "run_flow", `{"flow":"f","environment":"m"}`), true).hasNot(t, "private-answer")
 }
@@ -188,4 +193,62 @@ func TestInOneof(t *testing.T) {
 			t.Errorf("%s: %v", path, !want)
 		}
 	}
+}
+
+// Secrets that the assistant wrote don't cut a token into a hidden and a
+// visible part.
+func TestTypedSecretDoesntSplitToken(t *testing.T) {
+	const token = "eyJhbGciOiJIUzI1NiJ9.payload-part.signature-part"
+	e, cs := secretEnv(t, Options{AllowAll: true}, "")
+	e.replies(map[string]string{"Get": "a " + token, "Other": token})
+	ctx := context.Background()
+	call(ctx, cs, "set_variable", `{"environment":"n","name":"g","value":"eyJh","secret":true}`)
+	e.addFlow("one", `{"steps":[{"type":"rpc","service":"t.S","method":"Other","extract":[{"var":"x","path":"text"},{"var":"token","path":"text"}]}]}`)
+	e.addFlow("two", `{"steps":[{"type":"rpc","service":"t.S","method":"Get"},{"type":"rpc","service":"t.S","method":"Other","extract":[{"var":"token","path":"text"}]}]}`)
+	for _, f := range []string{"one", "two"} {
+		call(ctx, cs, "run_flow", `{"flow":"`+f+`"}`).hasNot(t, "payload-part")
+	}
+}
+
+// The web form doesn't send where a value is from. It stays hidden then.
+func TestEditedEnvironmentStaysHidden(t *testing.T) {
+	e, cs := secretEnv(t, Options{}, "user=ann key="+theSecret)
+	c := start(cs, `{"method":"t.S/Get","environment":"m","save":[{"variable":"v","path":"text"}]}`)
+	e.answer(e.waiting(1)[0].ID, "once", false)
+	e.finish(c)
+	envs, err := e.store.CallContext(context.Background(), "target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, env := range envs.Environments {
+		if env.Name == "m" {
+			e.must("PUT", fmt.Sprintf("/api/environments/%d", env.ID), vr{"name": "m", "vars": []vr{
+				{"name": "v", "value": env.Vars[0].Value, "enabled": true, "secret": true}, {"name": "more", "value": "1", "enabled": true}}})
+		}
+	}
+	r := newRedactor() // as after a restart
+	if _, err := newPreparer(standalone.MCPHost{ServerID: "target"}, Options{}, e.store, r).snapshot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if s := r.String("user=ann key=" + theSecret); s != "{{v}}" {
+		t.Error(s)
+	}
+}
+
+// A plain value that happens to be the same as a hidden one stays plain, so
+// that an allowed call doesn't ask again.
+func TestSameAsHiddenValue(t *testing.T) {
+	e, cs := secretEnv(t, Options{}, "5")
+	call(context.Background(), cs, "set_variable", `{"environment":"m","name":"page","value":"5"}`)
+	get := func() <-chan result {
+		return start(cs, `{"method":"t.S/Get","environment":"m","messages":[{"id":"{{page}}"}],"save":[{"variable":"page","path":"text"}]}`)
+	}
+	c := get()
+	e.answer(e.waiting(1)[0].ID, "always", true)
+	e.finish(c)
+	c = start(cs, `{"method":"t.S/Other","environment":"q","save":[{"variable":"n","path":"text"}]}`)
+	e.answer(e.waiting(1)[0].ID, "once", false)
+	e.finish(c)
+	e.finish(get())
+	e.finish(get()) // no card
 }

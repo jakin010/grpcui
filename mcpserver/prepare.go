@@ -338,11 +338,7 @@ func (p *preparer) newSnapshot(cc *storage.CallContext) *snapshot {
 			if selected && v.Enabled {
 				s.secret[v.Name] = true
 			}
-			if label := "{{" + v.Name + "}}"; v.FromAnswer {
-				p.redact.addResponse(v.Value, label)
-			} else {
-				p.redact.addAnswer(v.Value, label)
-			}
+			p.redact.addVariable(v.Value, "{{"+v.Name+"}}", v.Origin)
 		}
 	}
 	if cc.Environment != nil {
@@ -365,10 +361,13 @@ func (s *snapshot) vars() reqvars.Vars {
 	if s.Environment != nil {
 		vars = reqvars.Merge(named(s.Globals), named(*s.Environment))
 	}
-	for n := range s.ownVars() {
-		v := vars[n]
-		v.Own = true
-		vars[n] = v
+	if s.Environment != nil && s.Environment.Source == storage.SourceAssistant {
+		for _, e := range s.Environment.Vars {
+			if v, ok := vars[e.Name]; ok && e.Enabled && e.Origin != "" {
+				v.Own = true
+				vars[e.Name] = v
+			}
+		}
 	}
 	maps.Copy(vars, s.run)
 	return vars
@@ -720,7 +719,8 @@ func (p *preparer) build(s *snapshot, call *preparedCall, args invokeArgs) error
 			users := h.Source != fromAssistant && h.Source != fromEnvironment && h.Source != fromFlow &&
 				!slices.ContainsFunc(reqvars.Names(h.Name+" "+h.Value), func(n string) bool {
 					_, inRun := s.run[n]
-					return inRun || vars[n].Own
+					_, isOwn := ownVars[n]
+					return inRun || isOwn
 				})
 			call.hide = append(call.hide, func() { p.hideHeader(name.Sent, h.Value, value.Sent, len(value.Secrets) > 0, users) })
 		}
@@ -820,7 +820,7 @@ func (f *useFinder) inherited(h reqvars.Header, setByFlow map[string]bool) []str
 // "-bin" headers, whose value is decoded before it is sent.
 // users says that all of it is the user's.
 func (p *preparer) hideHeader(name, template, sent string, hasSecret, users bool) {
-	hide := p.redact.addAnswer
+	hide := p.redact.addResponse // with the user's secrets in it replaced
 	if users {
 		hide = p.redact.addSecret
 	}

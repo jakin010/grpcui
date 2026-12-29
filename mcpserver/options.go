@@ -84,7 +84,7 @@ type library interface {
 	AssistantEnvironment(ctx context.Context, name string, create bool) (env storage.Environment, created bool, err error)
 	CheckAssistantEnvironment(ctx context.Context, id int64) error
 	RemoveUnusedEnvironment(ctx context.Context, id int64) error
-	SetAssistantVariable(ctx context.Context, environmentID int64, name, value string, secret, fromAnswer bool) error
+	SetAssistantVariable(ctx context.Context, environmentID int64, name, value string, secret bool, origin string) error
 	RemoveAssistantVariable(ctx context.Context, environmentID int64, name string, uses func(header string) bool) (bool, error)
 	SetAssistantHeader(ctx context.Context, environmentID int64, name, value string) error
 }

@@ -186,9 +186,9 @@ func (t *tools) saveValues(ctx context.Context, call *preparedCall, res *grpcui.
 		if secret {
 			t.redact.addResponse(value, label)
 		}
-		// a secret or hidden value that the server sent back
-		secret = secret || t.redact.String(value) != value
-		if err := t.library.SetAssistantVariable(ctx, call.environmentID, s.Variable, value, secret, true); err != nil {
+		// a secret that the server sent back
+		secret = secret || t.redact.library.String(value) != value
+		if err := t.library.SetAssistantVariable(ctx, call.environmentID, s.Variable, value, secret, ""); err != nil {
 			e := t.toToolError("invoke_method", environmentError(call.environment, err))
 			failed = append(failed, notSaved{s.Variable, e.Message})
 			continue
@@ -221,7 +221,7 @@ func (t *tools) setVariable(ctx context.Context, _ *mcp.CallToolRequest, args se
 	}
 	defer unused()
 	secret := args.Secret || sensitive(args.Name)
-	if err := t.library.SetAssistantVariable(ctx, env.ID, args.Name, args.Value, secret, false); err != nil {
+	if err := t.library.SetAssistantVariable(ctx, env.ID, args.Name, args.Value, secret, storage.OriginAssistant); err != nil {
 		return nil, environmentError(env.Name, err)
 	}
 	return map[string]any{"environment": env.Name, "name": args.Name, "secret": secret}, nil

@@ -29,6 +29,12 @@ type Environment struct {
 	UpdatedAt string      `json:"updatedAt"`
 }
 
+// Origins of variables in environments of the assistant.
+const (
+	OriginAssistant = "assistant" // it chose the value
+	OriginMixed     = "mixed"     // made from such a value and more
+)
+
 // Variable is one variable of an environment. The web form substitutes
 // "{{name}}" in requests with its value.
 type Variable struct {
@@ -36,9 +42,9 @@ type Variable struct {
 	Value   string `json:"value"`
 	Enabled bool   `json:"enabled"`
 	Secret  bool   `json:"secret,omitempty"`
-	// FromAnswer says that a server sent the value, which is only known in
-	// environments of the assistant.
-	FromAnswer bool `json:"fromAnswer,omitempty"`
+	// Origin says where the value is from, if it is one that the assistant
+	// saved. Without it, a server may have sent it.
+	Origin string `json:"origin,omitempty"`
 }
 
 type validEnvironment struct {
