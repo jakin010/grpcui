@@ -35,8 +35,9 @@ type redactor struct {
 	whole    map[string]string // text that is a secret as a whole -> label
 	known    map[string]bool   // values given to add
 	patterns []secretPattern
-	short    []secretPattern // looked for in what encoded text decodes to
-	seen     map[string]bool // text of patterns
+	byText   map[string]int   // text of a pattern -> its index
+	sizes    map[string][]int // first bytes of patterns -> the lengths of those
+	short    []secretPattern  // looked for in what encoded text decodes to
 	// library knows the user's secrets and nothing else. They are replaced
 	// first, so that what the assistant chose, which the rest of the redactor
 	// may know, can't show anything about them.
@@ -61,7 +62,7 @@ func newRedactor() *redactor {
 }
 
 func newPlainRedactor() *redactor {
-	return &redactor{whole: map[string]string{}, known: map[string]bool{}, seen: map[string]bool{}, withKeys: map[string]bool{}}
+	return &redactor{whole: map[string]string{}, known: map[string]bool{}, byText: map[string]int{}, sizes: map[string][]int{}, withKeys: map[string]bool{}}
 }
 
 // addSecret adds a secret and the forms that grpcui makes of it when it is
@@ -243,9 +244,13 @@ func (r *redactor) add(value, label string) {
 func unquoted(s string) string { return s[1 : len(s)-1] }
 
 func (r *redactor) pattern(text, label string, encoded bool) {
-	if !r.seen[text] {
-		r.seen[text] = true
-		r.patterns = append(r.patterns, secretPattern{text, label, encoded})
+	if _, ok := r.byText[text]; ok {
+		return
+	}
+	r.byText[text] = len(r.patterns)
+	r.patterns = append(r.patterns, secretPattern{text, label, encoded})
+	if start := text[:minPartialSecret]; !slices.Contains(r.sizes[start], len(text)) {
+		r.sizes[start] = append(r.sizes[start], len(text))
 	}
 }
 
@@ -269,14 +274,18 @@ func (r *redactor) String(s string) string {
 		return l
 	}
 	var spans []span
-	for _, p := range r.patterns {
-		for at := 0; at <= len(s)-len(p.text); {
-			i := strings.Index(s[at:], p.text)
-			if i < 0 {
-				break
+	next := map[int]int{} // encoded patterns -> where their last match ended
+	for at := 0; at+minPartialSecret <= len(s); at++ {
+		for _, size := range r.sizes[s[at:at+minPartialSecret]] {
+			if at+size > len(s) {
+				continue
 			}
-			m := span{at + i, at + i + len(p.text), p.label, len(p.text)}
-			at = m.from + 1
+			i, ok := r.byText[s[at:at+size]]
+			if !ok || at < next[i] {
+				continue
+			}
+			p := &r.patterns[i]
+			m := span{at, at + len(p.text), p.label, len(p.text)}
 			if p.encoded {
 				for m.from > 0 && isEncodedChar(s[m.from-1]) {
 					m.from--
@@ -284,7 +293,7 @@ func (r *redactor) String(s string) string {
 				for m.to < len(s) && isEncodedChar(s[m.to]) {
 					m.to++
 				}
-				at = m.to
+				next[i] = m.to
 			}
 			spans = append(spans, m)
 		}

@@ -205,8 +205,10 @@ func authScheme(name, value string) (scheme, rest string) {
 // snapshot is a consistent view of the user's settings.
 type snapshot struct {
 	*storage.CallContext
-	secret map[string]bool // names of variables that are secret
-	scopes map[string][]reqvars.Row
+	secret map[string]bool // names of variables in effect that are secret
+	// usersSecret are those of the user, in any environment.
+	usersSecret map[string]bool
+	scopes      map[string][]reqvars.Row
 	// defaults are the headers of -default-header.
 	defaults []reqvars.Row
 	// own are the headers of the assistant's environment and of the flow run.
@@ -283,54 +285,69 @@ func (p *preparer) newSnapshot(cc *storage.CallContext) *snapshot {
 			inHeader(r.Name, r.Value)
 		}
 	}
-	for _, env := range cc.Environments {
-		for _, r := range env.Headers {
-			// a flow can have put a variable of the user in it, which isn't a
-			// secret because of that
-			for _, n := range reqvars.Names(r.Value) {
-				if sensitive(r.Name) && slices.ContainsFunc(env.Vars, func(v storage.Variable) bool { return v.Name == n }) {
-					s.secret[n] = true
-				}
-			}
-			if cc.Environment != nil && env.ID == cc.Environment.ID {
-				s.own = append(s.own, reqvars.Row(r))
-			}
-		}
-	}
-	for _, env := range cc.Environments {
+	userEnvs := append([]storage.Environment{cc.Globals}, cc.Environments...)
+	userEnvs = slices.DeleteFunc(userEnvs, func(env storage.Environment) bool { return env.Source == storage.SourceAssistant })
+	for _, env := range userEnvs {
 		for _, v := range env.Vars {
-			if sensitive(v.Name) {
+			if v.Secret || sensitive(v.Name) {
 				s.secret[v.Name] = true
 			}
 		}
 	}
-	for _, env := range cc.Environments {
-		for _, v := range env.Vars {
-			if v.Secret {
-				s.secret[v.Name] = true
-			}
-		}
-	}
+	s.usersSecret = maps.Clone(s.secret)
 
 	// the first label of a value is kept, so start with the variables in use
-	envs := []storage.Environment{cc.Globals}
-	if cc.Environment != nil {
-		envs = []storage.Environment{*cc.Environment, cc.Globals}
+	if cc.Environment != nil && cc.Environment.Source != storage.SourceAssistant {
+		userEnvs = slices.Insert(userEnvs, 0, *cc.Environment)
 	}
-	for _, env := range append(envs, cc.Environments...) {
+	for _, env := range userEnvs {
 		for _, v := range env.Vars {
-			switch label := "{{" + v.Name + "}}"; {
-			case !s.secret[v.Name]:
-			case env.Source == storage.SourceAssistant:
-				p.redact.addAnswer(v.Value, label)
-			default:
-				p.redact.addSecret(v.Value, label)
+			if s.usersSecret[v.Name] {
+				p.redact.addSecret(v.Value, "{{"+v.Name+"}}")
 			}
 		}
 	}
 	for _, rows := range s.scopes {
 		for _, r := range rows {
 			addSensitiveHeader(p.redact, r.Name, r.Value)
+		}
+	}
+
+	// Those of the assistant come last, since addResponse needs the others. A
+	// secret of its environments says nothing about variables of the user with
+	// the same name.
+	envs := cc.Environments
+	if cc.Environment != nil {
+		envs = append([]storage.Environment{*cc.Environment}, envs...)
+	}
+	for _, env := range envs {
+		if env.Source != storage.SourceAssistant {
+			continue
+		}
+		selected := cc.Environment != nil && env.ID == cc.Environment.ID
+		inHeaders := map[string]bool{}
+		for _, r := range env.Headers {
+			for _, n := range reqvars.Names(r.Value) {
+				inHeaders[n] = inHeaders[n] || sensitive(r.Name)
+			}
+		}
+		for _, v := range env.Vars {
+			if !v.Secret && !sensitive(v.Name) && !inHeaders[v.Name] && !s.usersSecret[v.Name] {
+				continue
+			}
+			if selected && v.Enabled {
+				s.secret[v.Name] = true
+			}
+			if label := "{{" + v.Name + "}}"; v.FromAnswer {
+				p.redact.addResponse(v.Value, label)
+			} else {
+				p.redact.addAnswer(v.Value, label)
+			}
+		}
+	}
+	if cc.Environment != nil {
+		for _, r := range cc.Environment.Headers {
+			s.own = append(s.own, reqvars.Row(r))
 		}
 	}
 	return s
@@ -400,7 +417,7 @@ func (s *snapshot) finder() *useFinder {
 			continue
 		}
 		for _, v := range env.Vars {
-			if s.secret[v.Name] {
+			if s.usersSecret[v.Name] {
 				if users[v.Name] == nil {
 					users[v.Name] = newPlainRedactor()
 				}
@@ -700,7 +717,12 @@ func (p *preparer) build(s *snapshot, call *preparedCall, args invokeArgs) error
 		shownHeaders = append(shownHeaders, show)
 		if h.Source != fromAssistant || len(value.Secrets) > 0 {
 			// the assistant knows the other values it wrote
-			call.hide = append(call.hide, func() { p.hideHeader(name.Sent, h.Value, value.Sent, len(value.Secrets) > 0) })
+			users := h.Source != fromAssistant && h.Source != fromEnvironment && h.Source != fromFlow &&
+				!slices.ContainsFunc(reqvars.Names(h.Name+" "+h.Value), func(n string) bool {
+					_, inRun := s.run[n]
+					return inRun || vars[n].Own
+				})
+			call.hide = append(call.hide, func() { p.hideHeader(name.Sent, h.Value, value.Sent, len(value.Secrets) > 0, users) })
 		}
 	}
 	// Errors that don't depend on values come first.
@@ -796,7 +818,12 @@ func (f *useFinder) inherited(h reqvars.Header, setByFlow map[string]bool) []str
 // hideHeader makes the redactor know the whole value of a header that holds a
 // secret, for when a part of it is written in the header itself, and for
 // "-bin" headers, whose value is decoded before it is sent.
-func (p *preparer) hideHeader(name, template, sent string, hasSecret bool) {
+// users says that all of it is the user's.
+func (p *preparer) hideHeader(name, template, sent string, hasSecret, users bool) {
+	hide := p.redact.addAnswer
+	if users {
+		hide = p.redact.addSecret
+	}
 	name = strings.ToLower(strings.TrimSpace(name))
 	if !hasSecret && !sensitive(name) {
 		return
@@ -804,7 +831,7 @@ func (p *preparer) hideHeader(name, template, sent string, hasSecret bool) {
 	label := "[hidden: " + name + "]"
 	if strings.HasSuffix(name, "-bin") {
 		for _, v := range grpcurl.MetadataFromHeaders([]string{name + ": " + sent})[name] {
-			p.redact.addAnswer(v, label)
+			hide(v, label)
 		}
 	}
 	if !sensitive(name) {
@@ -813,7 +840,7 @@ func (p *preparer) hideHeader(name, template, sent string, hasSecret bool) {
 	addSensitiveHeader(p.redact, name, template)
 	if _, rest := authScheme(name, template); !hasSecret || !isOneVariable(rest) {
 		_, rest := authScheme(name, sent)
-		p.redact.addAnswer(rest, label)
+		hide(rest, label)
 	}
 }
 

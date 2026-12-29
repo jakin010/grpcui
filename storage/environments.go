@@ -36,6 +36,9 @@ type Variable struct {
 	Value   string `json:"value"`
 	Enabled bool   `json:"enabled"`
 	Secret  bool   `json:"secret,omitempty"`
+	// FromAnswer says that a server sent the value, which is only known in
+	// environments of the assistant.
+	FromAnswer bool `json:"fromAnswer,omitempty"`
 }
 
 type validEnvironment struct {

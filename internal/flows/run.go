@@ -778,7 +778,7 @@ func (r *runner) ask(ctx context.Context, st *Step) result {
 			return fail(*e)
 		}
 		if usesOwn(vars, used) {
-			q.OwnOptions = len(used) == 1 && isVariable(c.From)
+			q.OwnOptions = len(used) == 1 && isVariable(c.From) && !r.vars[used[0]].Mixed
 			q.MixedOptions = !q.OwnOptions
 		}
 		if len(items) == 0 {

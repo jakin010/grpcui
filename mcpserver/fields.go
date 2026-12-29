@@ -40,6 +40,7 @@ func inOneof(md *desc.MessageDescriptor, path string) bool {
 		if md == nil {
 			return false
 		}
+		key, _, _ = strings.Cut(key, "[")
 		fd := findField(md, key)
 		if fd == nil {
 			continue // such as an index

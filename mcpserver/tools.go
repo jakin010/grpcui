@@ -479,7 +479,8 @@ func (t *tools) describeEntry(h historyEntry, md *desc.MethodDescriptor, allowed
 
 	if mine {
 		if a, ok := t.answers.get(h.ID); ok {
-			values := a.showValues || allowed
+			// a run can pass on values of other methods, which it hides
+			values := a.showValues || allowed && h.Flow == ""
 			e.ValuesHidden = !values
 			if withResult {
 				a = a.redacted(t.redact)

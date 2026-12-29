@@ -614,7 +614,7 @@ func (t *tools) runFlow(ctx context.Context, req *mcp.CallToolRequest, args runF
 	if err != nil {
 		return nil, err
 	}
-	run := t.runs.add(&flowRun{t: t, f: f, g: g, ctx: running, answer: make(chan flows.Answer), changed: make(chan struct{}, 1)})
+	run := t.runs.add(&flowRun{t: t, shown: map[string]string{}, f: f, g: g, ctx: running, answer: make(chan flows.Answer), changed: make(chan struct{}, 1)})
 	started = true
 	go func() {
 		defer unused()
@@ -667,6 +667,7 @@ type flowRun struct {
 	steps    []flows.StepRun
 	told     int // steps whose responses the assistant already got
 	vars     []flows.Variable
+	shown    map[string]string   // values of vars, redacted when they were set
 	headers  []storage.HeaderRow // to send with the calls of this run
 	question *flows.Question
 	end      *flows.End
@@ -949,21 +950,28 @@ func (r *flowRun) SetVariable(ctx context.Context, v flows.Variable) error {
 	// what the user didn't let the assistant see must not be shown by a later
 	// call that uses the variable either
 	label, hidden := "{{"+v.Name+"}}", v.FromResponse && !r.g.showValues
-	if v.Secret = v.Secret || hidden; v.Secret && v.FromResponse && !v.Own && !v.Mixed {
+	kept, sent := v.SaveTo != "flow" && r.f.keeps, v.FromResponse && !v.Own && !v.Mixed
+	switch {
+	case !v.Secret && !kept:
+		// It is gone after the run, whose answers don't show it anyway. It can
+		// be anything, so later ones shouldn't miss it.
+	case (v.Secret || hidden) && sent:
 		r.t.redact.addResponse(v.Value, label)
-	} else if v.Secret {
+	case v.Secret || hidden:
 		r.t.redact.addAnswer(v.Value, label)
 	}
-	if v.SaveTo != "flow" && r.f.keeps {
-		// Also if it is a secret that the server sent back. The assistant must
+	v.Secret = v.Secret || hidden
+	if kept {
+		// Also if it is a secret or hidden value that the server sent back. The assistant must
 		// not learn that of its own text.
-		secret := v.Secret || v.Mixed || !v.Own && r.t.redact.library.String(v.Value) != v.Value
-		if err := r.t.library.SetAssistantVariable(ctx, r.f.environmentID, v.Name, v.Value, secret); err != nil {
+		secret := v.Secret || v.Mixed || !v.Own && r.t.redact.String(v.Value) != v.Value
+		if err := r.t.library.SetAssistantVariable(ctx, r.f.environmentID, v.Name, v.Value, secret, sent); err != nil {
 			return r.hostError(err)
 		}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.shown[v.Name] = r.t.redact.String(v.Value)
 	r.vars = append(slices.DeleteFunc(r.vars, func(o flows.Variable) bool { return o.Name == v.Name }), v)
 	return nil
 }
@@ -980,7 +988,22 @@ func (r *flowRun) SetHeader(ctx context.Context, name, value string, v flows.Var
 	return nil
 }
 
+// StepChanged keeps the texts as they may be shown now. If they were redacted
+// only for a reply, the assistant could add secrets of its own meanwhile, and
+// see from what they match what is hidden.
 func (r *flowRun) StepChanged(s flows.StepRun) {
+	red := r.t.redact
+	if s.Err != nil {
+		s.Err = &flows.Error{Text: red.String(s.Err.Text), Safe: red.String(s.Err.Safe)}
+	}
+	if s.Response != nil {
+		s.Response = red.JSON(s.Response)
+	}
+	if b, err := marshal(s.Violations); err == nil && len(s.Violations) > 0 {
+		var clean []flows.Violation
+		_ = json.Unmarshal(red.JSON(b), &clean)
+		s.Violations = clean
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if n := len(r.steps); n > 0 && r.steps[n-1].Run == s.Run {
@@ -1211,7 +1234,7 @@ func (r *flowRun) reply() *flowReplyView {
 		if o.Hidden = x.Secret || x.Mixed || x.FromResponse && !values; !o.Hidden {
 			s := cut(x.Value, 500)
 			if !x.Own {
-				s = cut(red.String(x.Value), 500)
+				s = cut(red.String(r.shown[x.Name]), 500)
 			}
 			o.Value = &s
 		}

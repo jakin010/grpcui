@@ -141,20 +141,20 @@ func (s *Store) changeAssistantEnvironment(ctx context.Context, id int64, change
 
 // SetAssistantVariable sets a variable in an environment of the assistant.
 // One that is secret stays so.
-func (s *Store) SetAssistantVariable(ctx context.Context, environmentID int64, name, value string, secret bool) error {
+func (s *Store) SetAssistantVariable(ctx context.Context, environmentID int64, name, value string, secret, fromAnswer bool) error {
 	if name = strings.TrimSpace(name); name == "" || strings.ContainsAny(name, "{} \t\r\n") {
 		return fmt.Errorf("%q isn't a name for a variable", name)
 	}
 	return s.changeAssistantEnvironment(ctx, environmentID, func(env *Environment) error {
 		if i := slices.IndexFunc(env.Vars, func(v Variable) bool { return v.Name == name }); i >= 0 {
 			v := &env.Vars[i]
-			v.Value, v.Enabled, v.Secret = value, true, v.Secret || secret
+			v.Value, v.Enabled, v.Secret, v.FromAnswer = value, true, v.Secret || secret, fromAnswer
 			return nil
 		}
 		if len(env.Vars) >= maxAssistantVars {
 			return errors.New("the environment has too many variables")
 		}
-		env.Vars = append(env.Vars, Variable{Name: name, Value: value, Enabled: true, Secret: secret})
+		env.Vars = append(env.Vars, Variable{Name: name, Value: value, Enabled: true, Secret: secret, FromAnswer: fromAnswer})
 		return nil
 	})
 }
@@ -364,15 +364,16 @@ func importFlow(ctx context.Context, tx *sql.Tx, rows []namedRow, kind, name, bo
 				same = append(same, r)
 			}
 		}
+		if len(same) > 1 {
+			// also if one is the same: the assistant must not learn that
+			f.Status, f.Error = ImportInvalid, "grpcui has several flows with this name, so it can't tell which one to replace"
+			return f, 0, nil
+		}
 		for _, r := range same {
 			if r.body == body {
 				f.Status = ImportSkipped
 				return f, r.id, nil
 			}
-		}
-		if len(same) > 1 {
-			f.Status, f.Error = ImportInvalid, "grpcui has several flows with this name, so it can't tell which one to replace"
-			return f, 0, nil
 		}
 		if len(same) == 1 {
 			f.Status, f.Before = ImportReplaced, same[0].body

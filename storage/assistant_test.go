@@ -53,7 +53,7 @@ func TestAssistantEnvironments(t *testing.T) {
 		if e.ID == env.ID {
 			continue
 		}
-		if err := s.SetAssistantVariable(ctx, e.ID, "a", "1", false); !errors.Is(err, ErrNotAssistants) {
+		if err := s.SetAssistantVariable(ctx, e.ID, "a", "1", false, false); !errors.Is(err, ErrNotAssistants) {
 			t.Errorf("set in %s: %v", e.Name, err)
 		}
 		if _, err := s.RemoveAssistantVariable(ctx, e.ID, "a", nil); !errors.Is(err, ErrNotAssistants) {
@@ -65,7 +65,7 @@ func TestAssistantEnvironments(t *testing.T) {
 	}
 
 	for _, v := range []string{"1", "2"} {
-		if err := s.SetAssistantVariable(ctx, env.ID, "token", v, v == "1"); err != nil {
+		if err := s.SetAssistantVariable(ctx, env.ID, "token", v, v == "1", false); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.SetAssistantHeader(ctx, env.ID, "Authorization", "Bearer {{token}}"+v); err != nil {
@@ -76,7 +76,7 @@ func TestAssistantEnvironments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e := cc.Environment; len(e.Vars) != 1 || e.Vars[0] != (Variable{"token", "2", true, true}) || len(e.Headers) != 1 || e.Headers[0].Value != "Bearer {{token}}2" {
+	if e := cc.Environment; len(e.Vars) != 1 || e.Vars[0] != (Variable{"token", "2", true, true, false}) || len(e.Headers) != 1 || e.Headers[0].Value != "Bearer {{token}}2" {
 		t.Errorf("%+v", e)
 	}
 	if cc, _ := s.CallContext(ctx, "x"); cc.Environment != nil {
@@ -87,7 +87,7 @@ func TestAssistantEnvironments(t *testing.T) {
 	if err := s.inTx(ctx, func(tx *sql.Tx) error { return selectEnvironment(ctx, tx, "other", env.ID) }); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetAssistantVariable(ctx, env.ID, "b", "1", false); !errors.Is(err, ErrEnvironmentSelected) {
+	if err := s.SetAssistantVariable(ctx, env.ID, "b", "1", false, false); !errors.Is(err, ErrEnvironmentSelected) {
 		t.Errorf("selected: %v", err)
 	}
 	if err := s.inTx(ctx, func(tx *sql.Tx) error { return selectEnvironment(ctx, tx, "other", 0) }); err != nil {
