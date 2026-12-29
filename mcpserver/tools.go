@@ -34,6 +34,7 @@ type tools struct {
 		isPaused() bool
 	}
 	runs    *flowRuns
+	inUse   environmentUse
 	events  *events
 	run     *runner
 	answers interface {
@@ -285,7 +286,7 @@ func (t *tools) invokeMethod(ctx context.Context, req *mcp.CallToolRequest, args
 	defer done()
 	ans, res := t.run.run(running, call, g)
 	if len(call.save) > 0 {
-		ans.common.Saved, ans.common.NotSaved = t.saveValues(ctx, call, res)
+		ans.common.Saved, ans.common.NotSaved = t.saveValues(ctx, call, res, g.showValues)
 		// it may hold what was just saved
 		*ans = ans.redacted(t.redact)
 	}

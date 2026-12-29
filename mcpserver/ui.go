@@ -47,30 +47,32 @@ func newUI(host standalone.MCPHost, store reader, a *approvals, ans *answers, ev
 // approvalView is what the user is shown. Kind says which of the fields it
 // has: those of a call, Flow or Import.
 type approvalView struct {
-	ID               string       `json:"id"`
-	Kind             string       `json:"kind"` // "call", "flow" or "import"
-	Flow             *flowView    `json:"flow,omitempty"`
-	Import           []importView `json:"import,omitempty"`
-	Saves            []saveView   `json:"saves,omitempty"`
-	CreatedAt        string       `json:"createdAt"`
-	ExpiresAt        string       `json:"expiresAt"`
-	Client           string       `json:"client"`
-	Server           string       `json:"server"`
-	EnvironmentID    int64        `json:"environmentId"`
-	Environment      string       `json:"environment"`
-	Service          string       `json:"service"`
-	Method           string       `json:"method"`
-	Streaming        string       `json:"streaming"`
-	Messages         []string     `json:"messages"` // text, so that the page can't change it by parsing it
-	Headers          []callHeader `json:"headers"`
-	RemovedHeaders   []string     `json:"removedHeaders"`
-	Uses             []string     `json:"uses"`
-	NewUses          []string     `json:"newUses"`
-	Known            bool         `json:"known"`
-	ShowValues       bool         `json:"showValues"`
-	CredentialFields []string     `json:"credentialFields"`
-	TimeoutSeconds   float64      `json:"timeoutSeconds"`
-	MaxMessages      int          `json:"maxMessages"`
+	ID     string       `json:"id"`
+	Kind   string       `json:"kind"` // "call", "flow" or "import"
+	Flow   *flowView    `json:"flow,omitempty"`
+	Import []importView `json:"import,omitempty"`
+	Saves  []saveView   `json:"saves,omitempty"`
+	// Variables are secret variables of the assistant's environment.
+	Variables        []variableView `json:"variables,omitempty"`
+	CreatedAt        string         `json:"createdAt"`
+	ExpiresAt        string         `json:"expiresAt"`
+	Client           string         `json:"client"`
+	Server           string         `json:"server"`
+	EnvironmentID    int64          `json:"environmentId"`
+	Environment      string         `json:"environment"`
+	Service          string         `json:"service"`
+	Method           string         `json:"method"`
+	Streaming        string         `json:"streaming"`
+	Messages         []string       `json:"messages"` // text, so that the page can't change it by parsing it
+	Headers          []callHeader   `json:"headers"`
+	RemovedHeaders   []string       `json:"removedHeaders"`
+	Uses             []string       `json:"uses"`
+	NewUses          []string       `json:"newUses"`
+	Known            bool           `json:"known"`
+	ShowValues       bool           `json:"showValues"`
+	CredentialFields []string       `json:"credentialFields"`
+	TimeoutSeconds   float64        `json:"timeoutSeconds"`
+	MaxMessages      int            `json:"maxMessages"`
 }
 
 const timeFormat = "2006-01-02T15:04:05.000Z"
@@ -103,6 +105,7 @@ func (c *preparedCall) describe(v *approvalView) {
 	for _, m := range c.shown {
 		v.Messages = append(v.Messages, indent(m))
 	}
+	v.Variables = c.variables
 	for _, s := range c.save {
 		v.Saves = append(v.Saves, saveView{Variable: s.Variable, From: s.from(), Path: s.Path})
 	}

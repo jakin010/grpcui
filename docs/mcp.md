@@ -34,6 +34,8 @@ sent, also if you change a variable or a header in the meantime.
 
 - Secret variables are shown as `{{name}}`, and the card says which secrets go where.
 - Headers of yours that may hold a credential are shown as *Hidden*.
+- Secret variables from an [environment of the assistant](#environments-of-the-assistant) are
+  listed with their values, since the assistant chose them. Open one to see it.
 - Characters that don't show, or that change the direction of text, are written as `\u202E`.
 
 | Button | Effect |
@@ -49,7 +51,8 @@ also covers later calls, and your own calls of the method in history. The card w
 fields of the response look like they hold a credential.
 
 An allowed method asks again when the assistant does something new with it: puts a secret in
-a field or header where you haven't allowed it, sets a header, or leaves out one of yours.
+a field or header where you haven't allowed it, sets a header, or leaves out one of yours. A
+header that its own environment adds, or that uses a variable from it, counts as set by it.
 
 A call waits 120 seconds (see `-mcp-approval-timeout`). Then, or if the assistant gives up or
 no page is open, nothing is sent. The card ignores clicks for the first moment after it shows
@@ -60,11 +63,13 @@ up, so that a click meant for something else doesn't answer it.
 When the assistant runs a [flow](rpc-flows.md) or a [passkey flow](passkeys.md), one card
 covers the whole run. It lists every method the flow can call, its passkey flows, the
 environment, what it asks the assistant for, where it uses secrets, and the variables it
-saves; open *Definition* for everything. The flow runs as the card shows it, also if you
-change it in the meantime.
+saves; open *Definition* for everything. It also shows the values of variables that come from
+an environment of the assistant. The flow runs as the card shows it: changes to the flow, your
+variables or your headers after that count for the next run.
 
 **Always allow in …** covers later runs of the flow in that environment, until the flow or a
-passkey flow it runs changes. Then you are asked again, and the card says so. It doesn't cover
+passkey flow it runs changes. Then you are asked again, and the card says so. You are also
+asked again when it would use a secret or header it didn't use before. It doesn't cover
 calls outside the flow, and always allowing a method doesn't cover flows that call it.
 
 **Let the assistant see the values** is for all answers in the run. When it is off, the
@@ -131,7 +136,7 @@ database, so they are gone after a restart.
 | `continue_flow` | Answers what a run asks for, or stops it | no; the run was allowed |
 | `import_flows` | Adds or replaces flows | yes, except with `-mcp-allow-all`; not to only check them |
 | `export_flows` | Your flows as JSON, without the credentials in them | no |
-| `list_passkeys` | The site and user of the passkeys grpcui made, never the private key | no |
+| `list_passkeys` | The site and user name of the passkeys grpcui made, also when the server chose them; never the private key | no |
 | `list_saved` | Your saved requests, without the credentials in them | no |
 | `save_request` | Adds a saved request | yes, except with `-mcp-allow-all` |
 | `set_variable`, `remove_variable` | Changes a variable in an [environment of its own](#environments-of-the-assistant) | no |
@@ -174,7 +179,8 @@ With a name, it uses and saves in that environment of the assistant.
 The assistant can make environments of its own, by giving `run_flow`, `invoke_method` or
 `set_variable` a name that you don't use. It can save values there: with `set_variable`, with a
 flow, or with `save` in `invoke_method`, which takes a value from the answer. A token it saves
-is a secret variable, and the assistant can use it in later calls without ever seeing it. A
+is a secret variable, and the assistant can use it in later calls without ever seeing it. So is
+every value from an answer whose values you didn't let it see. A
 flow step that also sends the variable as a header does so for the calls in that environment
 only.
 
@@ -228,7 +234,9 @@ or `[hidden]`:
 - the values of secret variables, of every environment;
 - the values of credential headers (such as `authorization` or `x-api-key`) from the scopes
   and from the command line, and the MCP token;
-- those values in hex, base64 or URL encoding, inside longer text too, if they are at least 4
+- in your saved requests and flows, also what is written in fields whose names suggest a
+  credential, such as `password`;
+- secret values in hex, base64 or URL encoding, inside longer text too, if they are at least 4
   characters long.
 
 It can't recognise a secret that

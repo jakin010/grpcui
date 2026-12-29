@@ -345,6 +345,7 @@ type result struct {
 	headers, trailers []Header
 	details           []json.RawMessage
 	input             string
+	secret            bool // message and input came from a secret variable
 	stopped           bool
 	method            *desc.MethodDescriptor // that message is a response of
 	begin             bool                   // message is the begin response
@@ -365,6 +366,11 @@ func RunPasskey(ctx context.Context, f *PasskeyFlow, host Host, opts Options) En
 	r.finishStep(res)
 	end := End{Kind: EndSuccess}
 	r.step.State = StepDone
+	if res.stopped {
+		e := plain("The run was stopped.")
+		r.step.State = StepStopped
+		end = End{Kind: EndStopped, Err: &e}
+	}
 	if res.err != nil {
 		r.step.State, r.step.Err = StepFailed, res.err
 		end = End{Kind: EndFail, Err: res.err}
@@ -521,7 +527,9 @@ func (r *runner) finishStep(res result) {
 		if res.method != nil {
 			s.Cases = oneofCases(res.method.GetOutputType(), res.message)
 		}
-		s.Violations = violations(res.message, false)
+		if !res.secret {
+			s.Violations = violations(res.message, false)
+		}
 	} else if len(res.details) > 0 {
 		s.Violations = violations(encode(res.details), true)
 	}
@@ -557,7 +565,7 @@ func (r *runner) runStep(ctx context.Context, f *Flow, at int) (next int, end *E
 		return 0, &End{Kind: EndStopped, Err: &e}, false
 	}
 	if st.Type == "input" && res.err == nil {
-		if err := r.save(ctx, Variable{Name: st.Var, Value: res.input, Secret: st.Secret, SaveTo: st.SaveTo,
+		if err := r.save(ctx, Variable{Name: st.Var, Value: res.input, Secret: st.Secret || res.secret, SaveTo: st.SaveTo,
 			FromResponse: st.Choices != nil}); err != nil {
 			e := hostError(err)
 			e.Text, e.Safe = "Couldn't save {{"+st.Var+"}}: "+e.Text, "Couldn't save {{"+st.Var+"}}: "+e.Safe
@@ -589,7 +597,8 @@ func (r *runner) runStep(ctx context.Context, f *Flow, at int) (next int, end *E
 				}
 				continue
 			}
-			v := Variable{Name: ex.Var, Value: text(val), SaveTo: ex.SaveTo, FromResponse: true, Secret: st.Secret || sensitivePath(ex)}
+			v := Variable{Name: ex.Var, Value: text(val), SaveTo: ex.SaveTo, FromResponse: true,
+				Secret: st.Secret || res.secret || sensitivePath(ex) || reqvars.Sensitive(ex.Header)}
 			err := r.save(ctx, v)
 			if err == nil && ex.Header != "" {
 				err = r.host.SetHeader(ctx, strings.TrimSpace(ex.Header), ex.Prefix+"{{"+ex.Var+"}}", v)
@@ -628,7 +637,8 @@ func (r *runner) runStep(ctx context.Context, f *Flow, at int) (next int, end *E
 			if t.Label == "" {
 				end.Label = fmt.Sprintf("Ended at step %d", n)
 			}
-			if t.DetailPath != "" && res.message != nil {
+			// a part of a secret wouldn't be recognised as one
+			if t.DetailPath != "" && res.message != nil && !res.secret {
 				if d := get(res.message, t.DetailPath); d != nil {
 					end.Detail = text(d)
 				}
@@ -777,7 +787,7 @@ func (r *runner) ask(ctx context.Context, st *Step) result {
 	if st.Choices.ValuePath != "" {
 		v = get(it, st.Choices.ValuePath)
 	}
-	res := result{message: it}
+	res := result{message: it, secret: q.SecretOptions}
 	if v != nil {
 		res.input = text(v)
 	}
@@ -803,7 +813,11 @@ func choices(c *Choices, vars reqvars.Vars) (items []json.RawMessage, secret boo
 	list := res.Sent
 	if s, ok := asString(list); ok {
 		if list = json.RawMessage(s); !json.Valid(list) {
-			return bad(Error{"The list to choose from isn't JSON: " + string([]rune(s)[:min(len([]rune(s)), 80)]), "The list to choose from isn't JSON."})
+			e := plain("The list to choose from isn't JSON.")
+			if len(res.Secrets) == 0 {
+				e.Text = "The list to choose from isn't JSON: " + string([]rune(s)[:min(len([]rune(s)), 80)])
+			}
+			return bad(e)
 		}
 	}
 	if c.Path != "" {

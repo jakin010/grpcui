@@ -318,12 +318,13 @@ func buildFinish(f *PasskeyDef, beginMsg, credential json.RawMessage, leaves map
 				continue
 			}
 			// The variables in the request are filled in later. The server
-			// must not be able to ask for one.
-			if src.From == "response" && len(reqvars.Names(string(raw))) > 0 {
+			// must not be able to ask for one, so look at the text itself,
+			// not at JSON, in which it can be written in other ways.
+			v, _ = decode(raw)
+			if src.From == "response" && hasVariable(v) {
 				problems = append(problems, path+": the begin response has a {{variable}} at "+src.Path)
 				continue
 			}
-			v, _ = decode(raw)
 		}
 		if _, isList := v.([]any); l.list && !isList {
 			v = []any{v}
@@ -331,6 +332,23 @@ func buildFinish(f *PasskeyDef, beginMsg, credential json.RawMessage, leaves map
 		setPath(data, path, v)
 	}
 	return encode(data), problems
+}
+
+// hasVariable reports whether a string or key in v has a {{variable}}.
+func hasVariable(v any) bool {
+	switch v := v.(type) {
+	case string:
+		return len(reqvars.Names(v)) > 0
+	case []any:
+		return slices.ContainsFunc(v, hasVariable)
+	case map[string]any:
+		for k, x := range v {
+			if hasVariable(k) || hasVariable(x) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (r *runner) runPasskey(ctx context.Context, pf *PasskeyFlow) (res result) {
@@ -380,8 +398,7 @@ func (r *runner) runPasskey(ctx context.Context, pf *PasskeyFlow) (res result) {
 	} else {
 		id, stopped, e := r.choosePasskey(ctx, opts)
 		if stopped {
-			e := plain("No passkey was chosen.")
-			return result{err: &e, code: "CANCELLED"}
+			return result{stopped: true}
 		} else if e != nil {
 			return fail(*e)
 		}
@@ -440,9 +457,12 @@ func (r *runner) choosePasskey(ctx context.Context, opts map[string]any) (id int
 	var e Error
 	switch {
 	case len(found) == 0 && len(list) > 0:
-		e = plain("None of grpcui's passkeys for %s is in the server's allowCredentials. Run a registration flow for this user first.", rpID)
+		e = Error{Safe: "None of grpcui's passkeys for this site is in the server's allowCredentials. Run a registration flow for this user first."}
+		e.Text = fmt.Sprintf("None of grpcui's passkeys for %s is in the server's allowCredentials. Run a registration flow for this user first.", rpID)
 	case len(found) == 0:
-		e = plain("grpcui has no passkeys for %s. Run a registration flow first.", rpID)
+		// the site can come from the response
+		e = Error{fmt.Sprintf("grpcui has no passkeys for %s. Run a registration flow first.", rpID),
+			"grpcui has no passkeys for the site this flow signs in to. Run a registration flow first."}
 	case r.opts.PasskeyID != 0:
 		if slices.ContainsFunc(found, func(p Passkey) bool { return p.ID == r.opts.PasskeyID }) {
 			return r.opts.PasskeyID, false, nil

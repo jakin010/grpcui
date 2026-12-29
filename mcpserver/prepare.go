@@ -86,6 +86,16 @@ type preparedCall struct {
 	// missing are variables that aren't defined. Only calls of flows are sent
 	// with some.
 	missing []string
+	// variables are those of the assistant's environment that are secret, so
+	// that the user can see what the assistant hides behind them.
+	variables []variableView
+}
+
+// variableView is a variable of the assistant's environment, for the user.
+type variableView struct {
+	Name   string `json:"name"`
+	Value  string `json:"value"`
+	Secret bool   `json:"secret"`
 }
 
 // callHeader is a header that is sent, for the user to see.
@@ -315,6 +325,21 @@ func (s *snapshot) vars() reqvars.Vars {
 	return vars
 }
 
+// ownVars returns the variables that are in effect because they are in the
+// environment in use, if that is one of the assistant.
+func (s *snapshot) ownVars() map[string]variableView {
+	out := map[string]variableView{}
+	if s.Environment == nil || s.Environment.Source != storage.SourceAssistant {
+		return out
+	}
+	for _, v := range s.Environment.Vars {
+		if v.Enabled {
+			out[v.Name] = variableView{v.Name, v.Value, s.secret[v.Name]}
+		}
+	}
+	return out
+}
+
 func splitMethod(md *desc.MethodDescriptor) (service, method string) {
 	return md.GetService().GetFullyQualifiedName(), md.GetName()
 }
@@ -436,6 +461,13 @@ func (p *preparer) build(s *snapshot, call *preparedCall, args invokeArgs) error
 	vars := s.vars()
 	input := md.GetInputType().GetFullyQualifiedName()
 
+	ownVars := s.ownVars()
+	showOwn := func(name string) {
+		if v, ok := ownVars[name]; ok && v.Secret && !slices.Contains(call.variables, v) {
+			call.variables = append(call.variables, v)
+		}
+	}
+
 	var uses, missing []string
 	filledIn := false // whether an error could show a variable's value
 	secret := false   // whether a secret was filled in
@@ -469,6 +501,7 @@ func (p *preparer) build(s *snapshot, call *preparedCall, args invokeArgs) error
 		}
 		for _, u := range res.Secrets {
 			uses = append(uses, "secret:"+u.Name+"@"+u.Place)
+			showOwn(u.Name)
 		}
 		sent = append(sent, res.Sent)
 		call.shown = append(call.shown, res.Shown)
@@ -518,6 +551,12 @@ func (p *preparer) build(s *snapshot, call *preparedCall, args invokeArgs) error
 			for _, n := range value.Secrets {
 				uses = append(uses, "secret:"+n+"@header:"+reqvars.HeaderKey(h.Name))
 			}
+		}
+		for _, n := range slices.Concat(name.Secrets, value.Secrets) {
+			showOwn(n)
+		}
+		if h.Source != fromAssistant && call.flow == "" {
+			uses = append(uses, s.inheritedUses(h, vars, ownVars)...)
 		}
 		sentHeaders = append(sentHeaders, grpcui.Header{Name: name.Sent, Value: value.Sent})
 		show := callHeader{Name: strings.ToLower(name.Shown), Value: value.Shown, From: h.Source}
@@ -588,6 +627,25 @@ func (p *preparer) build(s *snapshot, call *preparedCall, args invokeArgs) error
 		}
 	}
 	p.setLimits(call, args)
+	return nil
+}
+
+// inheritedUses returns the uses to ask about for a header that isn't in the
+// request, but which the assistant can still change: one of its environment,
+// or one of the user with a variable that its environment defines.
+func (s *snapshot) inheritedUses(h reqvars.Header, vars reqvars.Vars, ownVars map[string]variableView) []string {
+	key := reqvars.HeaderKey(h.Name)
+	isOwn := func(n string) bool { _, ok := ownVars[n]; return ok }
+	switch {
+	case h.Source == fromEnvironment:
+		uses := []string{"header:" + key}
+		for _, n := range vars.Text(h.Value).Secrets {
+			uses = append(uses, "secret:"+n+"@header:"+key)
+		}
+		return uses
+	case slices.ContainsFunc(reqvars.Names(h.Name+" "+h.Value), isOwn):
+		return []string{"header:" + key}
+	}
 	return nil
 }
 

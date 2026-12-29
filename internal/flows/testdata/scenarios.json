@@ -105,6 +105,13 @@
     "map": {"challenge": {"from": "response", "path": "text"}}, "result": {"raw": {"from": "credential", "key": "id"}}}}],
   "flow": {"steps": [{"type": "passkey", "passkeyFlowId": 3}]}, "replies": {"t.S.Begin": [{"message": {"text": "abc"}}]}},
 
+ {"name": "a server that asks for a variable", "credential": {"id": "aWQ", "response": {}}, "vars": [{"name": "k", "value": "v", "enabled": true}],
+  "passkeyFlows": [{"id": 3, "name": "add", "kind": "register", "flow": {
+    "begin": {"service": "t.S", "method": "Begin"}, "finish": {"service": "t.S", "method": "Finish"},
+    "map": {"challenge": {"from": "value", "value": "AA"}, "user.id": {"from": "value", "value": "AA"}, "user.name": {"from": "value", "value": "a"}},
+    "result": {"id": {"from": "response", "path": "text"}}}}],
+  "flow": {"steps": [{"type": "passkey", "passkeyFlowId": 3}]}, "replies": {"t.S.Begin": [{"message": {"text": "{{\n k}}"}}]}},
+
  {"name": "a passkey flow that is gone", "flow": {"steps": [{"type": "passkey", "passkeyFlowId": 9}]}}
 ],
 "violations": [

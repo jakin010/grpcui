@@ -198,9 +198,16 @@ func (s *Store) deleteSaved(ctx context.Context, id int64) (bool, error) {
 // a different request is added under the first free numbered name. It
 // returns how many it added (renamed ones included), skipped and renamed.
 func (s *Store) importSaved(ctx context.Context, items []validSavedRequest) (imported, skipped, renamed int, err error) {
+	imported, skipped, renamed, _, err = s.importSavedAs(ctx, items, false)
+	return imported, skipped, renamed, err
+}
+
+// importSavedAs is importSaved that also returns the name of the last one it
+// added. With dryRun, it adds nothing.
+func (s *Store) importSavedAs(ctx context.Context, items []validSavedRequest, dryRun bool) (imported, skipped, renamed int, stored string, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, "", err
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -210,11 +217,11 @@ func (s *Store) importSaved(ctx context.Context, items []validSavedRequest) (imp
 		// import count as stored.
 		names, err := savedNames(ctx, tx, v.service, v.method, "")
 		if err != nil {
-			return 0, 0, 0, err
+			return 0, 0, 0, "", err
 		}
 		same, err := savedNames(ctx, tx, v.service, v.method, v.request)
 		if err != nil {
-			return 0, 0, 0, err
+			return 0, 0, 0, "", err
 		}
 		if isStoredAs(v.name, same) {
 			skipped++
@@ -233,11 +240,15 @@ func (s *Store) importSaved(ctx context.Context, items []validSavedRequest) (imp
 			`INSERT INTO saved_requests (service, method, name, description, request, created_at, updated_at)
 			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
 			v.service, v.method, name, v.description, v.request, t, t); err != nil {
-			return 0, 0, 0, err
+			return 0, 0, 0, "", err
 		}
 		imported++
+		stored = name
 	}
-	return imported, skipped, renamed, tx.Commit()
+	if dryRun {
+		return imported, skipped, renamed, stored, nil
+	}
+	return imported, skipped, renamed, stored, tx.Commit()
 }
 
 // savedNames returns the names of the saved requests of the given method,

@@ -1,9 +1,11 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -177,6 +179,13 @@ func (t *tools) importFlows(ctx context.Context, req *mcp.CallToolRequest, args 
 	if err != nil {
 		return nil, err
 	}
+	for i, raw := range raws {
+		if f := &plan[i]; f.Status != storage.ImportInvalid {
+			if err := checkFlow(f.Type, raw); err != nil {
+				f.Status, f.Error = storage.ImportInvalid, err.Error()
+			}
+		}
+	}
 	reply := func(imported bool) any {
 		list := []importedView{}
 		for i, f := range plan {
@@ -235,6 +244,86 @@ func (t *tools) importFlows(ctx context.Context, req *mcp.CallToolRequest, args 
 	return reply(true), nil
 }
 
+// flowKeys are the names that the parts of a flow have.
+var flowKeys = strings.Fields("name kind flow generate steps var value saveTo id type service method request data metadata timeout_secs enabled " +
+	"passkeyFlowId passkeyFlow label secret choices from path labelPath valuePath extract header prefix branches when then field code error " +
+	"goto end detailPath onError authenticator origin begin finish map result key enc")
+
+// checkFlow returns an error if grpcui can't read a flow, or if different
+// parts of grpcui could read it differently: then the user would be shown
+// something else than what runs.
+func checkFlow(kind string, raw json.RawMessage) error {
+	if err := checkKeys(raw, true); err != nil {
+		return err
+	}
+	var err error
+	if kind == typePasskey {
+		err = json.Unmarshal(raw, &struct{ Flow flows.PasskeyDef }{})
+	} else {
+		err = json.Unmarshal(raw, &struct{ Flow flows.Flow }{})
+	}
+	if te := (*json.UnmarshalTypeError)(nil); errors.As(err, &te) {
+		return fmt.Errorf("%s can't be a %s", strings.TrimPrefix(te.Field, "Flow."), te.Value)
+	}
+	return err
+}
+
+// checkKeys refuses keys that are there twice and, if names is set, those that
+// Go takes for one of flowKeys and JavaScript doesn't.
+func checkKeys(raw json.RawMessage, names bool) error {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' && raw[0] != '[' {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		key := ""
+		if raw[0] == '{' {
+			tok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, _ = tok.(string)
+			if seen[key] {
+				return fmt.Errorf("it has the key %q twice in the same place", key)
+			}
+			seen[key] = true
+			if names && !slices.Contains(flowKeys, key) {
+				for _, k := range flowKeys {
+					if strings.EqualFold(k, key) {
+						return fmt.Errorf("the key %q must be written as %q", key, k)
+					}
+				}
+			}
+		}
+		var item json.RawMessage
+		if err := dec.Decode(&item); err != nil {
+			return err
+		}
+		var err error
+		switch {
+		case names && (key == "map" || key == "result"):
+			// its keys are paths
+			var sources map[string]json.RawMessage
+			if err = checkKeys(item, false); err == nil && json.Unmarshal(item, &sources) == nil {
+				for _, src := range sources {
+					err = errors.Join(err, checkKeys(src, true))
+				}
+			}
+		default:
+			err = checkKeys(item, names && key != "data" && key != "value")
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // importedMethods returns the methods that a flow in an import calls itself.
 func importedMethods(raw json.RawMessage) []string {
 	var f struct {
@@ -268,7 +357,7 @@ func (t *tools) exportFlows(ctx context.Context, _ *mcp.CallToolRequest, args ex
 	if _, err := t.prepare.snapshot(ctx); err != nil { // for the redactor
 		return nil, err
 	}
-	all, err := t.readFlows(ctx)
+	all, unreadable, err := t.readFlows(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -308,6 +397,16 @@ func (t *tools) exportFlows(ctx context.Context, _ *mcp.CallToolRequest, args ex
 				t.hideHeaders(c, f.name, &hidden)
 			}
 		}
+		before, err := marshal(m)
+		if err != nil {
+			return err
+		}
+		hideFlowLiterals(m)
+		if after, err := marshal(m); err != nil {
+			return err
+		} else if string(after) != string(before) && !slices.Contains(hidden, f.name) {
+			hidden = append(hidden, f.name)
+		}
 		item["name"], item["flow"] = f.name, m
 		b, err := marshal(item)
 		if err != nil {
@@ -342,6 +441,9 @@ func (t *tools) exportFlows(ctx context.Context, _ *mcp.CallToolRequest, args ex
 		}
 	}
 	out := map[string]any{"data": map[string]any{"grpcui": 1, "passkeyFlows": pks, "rpcFlows": rpcs}}
+	if len(unreadable) > 0 {
+		out["unreadable"] = unreadable
+	}
 	if len(hidden) > 0 {
 		out["note"] = "Credentials in these flows were replaced by " + hiddenLabel + " or left out. Don't import them with replace, or they would be lost."
 		out["incomplete"] = hidden
@@ -374,6 +476,102 @@ func (t *tools) hidesHeader(name, value string) bool {
 	}
 	_, rest := authScheme(name, value)
 	return !isOneVariable(rest)
+}
+
+// hideLiteral returns value, or a label if name suggests that it is a
+// credential and it isn't just a variable.
+func hideLiteral(name, value string) string {
+	if value == "" || !sensitive(name) || isOneVariable(strings.TrimSpace(value)) {
+		return value
+	}
+	return hiddenLabel
+}
+
+// hideFields replaces the values of fields whose names suggest a credential.
+// name is that of the field v is in.
+func hideFields(name string, v any) any {
+	switch v := v.(type) {
+	case string:
+		return hideLiteral(name, v)
+	case json.Number:
+		if hideLiteral(name, v.String()) == hiddenLabel {
+			return hiddenLabel
+		}
+	case []any:
+		for i := range v {
+			v[i] = hideFields(name, v[i])
+		}
+	case map[string]any:
+		for k := range v {
+			v[k] = hideFields(k, v[k])
+		}
+	}
+	return v
+}
+
+func hideFieldsJSON(raw json.RawMessage) json.RawMessage {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if dec.Decode(&v) != nil {
+		return raw
+	}
+	b, err := marshal(hideFields("", v))
+	if err != nil {
+		return raw
+	}
+	return b
+}
+
+// hideFlowLiterals hides credentials that are written in the definition of a
+// flow. Those in headers are left to hideHeaders.
+func hideFlowLiterals(flow map[string]any) {
+	list := func(v any) (out []map[string]any) {
+		items, _ := v.([]any)
+		for _, x := range items {
+			if m, ok := x.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	str := func(m map[string]any, key string) string { s, _ := m[key].(string); return s }
+	body := func(call map[string]any) {
+		if req, ok := call["request"].(map[string]any); ok && req["data"] != nil {
+			req["data"] = hideFields("", req["data"])
+		}
+	}
+	for _, g := range list(flow["generate"]) {
+		if v, ok := g["value"].(string); ok {
+			g["value"] = hideLiteral(str(g, "var"), v)
+		}
+	}
+	for _, st := range list(flow["steps"]) {
+		body(st)
+		for _, ex := range list(st["extract"]) {
+			prefix := str(ex, "prefix")
+			_, rest := authScheme(str(ex, "header"), prefix)
+			if strings.HasSuffix(prefix, " ") && !strings.Contains(strings.TrimSpace(prefix), " ") {
+				rest = "" // just "Bearer "
+			}
+			if hideLiteral(str(ex, "header"), rest) == hiddenLabel {
+				ex["prefix"] = hiddenLabel
+			}
+		}
+	}
+	for _, k := range []string{"begin", "finish"} {
+		if call, ok := flow[k].(map[string]any); ok {
+			body(call)
+		}
+	}
+	for _, k := range []string{"map", "result"} {
+		sources, _ := flow[k].(map[string]any)
+		for path, src := range sources {
+			if src, ok := src.(map[string]any); ok && src["from"] == "value" {
+				src["value"] = hideFields(path[strings.LastIndexByte(path, '.')+1:], src["value"])
+			}
+		}
+	}
 }
 
 type listSavedArgs struct {
@@ -426,7 +624,7 @@ func (t *tools) listSaved(ctx context.Context, _ *mcp.CallToolRequest, args list
 		}
 		md, _ := t.prepare.findMethod(it.Service + "/" + it.Method)
 		v := savedRequestView{Name: t.redact.String(it.Name), Description: t.redact.String(it.Description), Method: it.Service + "/" + it.Method,
-			Messages: t.redact.messages(asMessages(md, r.Data)), Timeout: r.Timeout}
+			Messages: t.redact.messages(asMessages(md, hideFieldsJSON(r.Data))), Timeout: r.Timeout}
 		for _, h := range r.Metadata {
 			if t.hidesHeader(h.Name, h.Value) {
 				h.Value = hiddenLabel
@@ -492,19 +690,34 @@ func (t *tools) saveRequest(ctx context.Context, req *mcp.CallToolRequest, args 
 	if err := storage.CheckSavedRequest(raw); err != nil {
 		return nil, toolErrorf("invalid_request", "%v", err)
 	}
-	p := &preparedImport{client: sessionClient(req.Session), items: []importView{{Type: "saved", Name: strings.TrimSpace(args.Name),
-		StoredName: strings.TrimSpace(args.Name), Status: storage.ImportAdded, Methods: []string{service + "/" + method}, Definition: indent(raw)}}}
+	name := strings.TrimSpace(args.Name)
+	reply := func(stored, status string) any {
+		out := map[string]any{"name": name, "method": service + "/" + method, "status": status}
+		if stored != name {
+			out["stored_name"] = stored
+		}
+		return out
+	}
+	stored, status, err := t.library.SaveRequest(ctx, raw, true)
+	if err != nil {
+		return nil, err
+	}
+	if status == storage.ImportSkipped {
+		return reply(stored, status), nil
+	}
+	p := &preparedImport{client: sessionClient(req.Session), items: []importView{{Type: "saved", Name: name,
+		StoredName: stored, Status: status, Methods: []string{service + "/" + method}, Definition: indent(raw)}}}
 	stop := reportProgress(ctx, req, waitingForUser)
 	_, err = t.approve.ask(ctx, p)
 	stop()
 	if err != nil {
 		return nil, err
 	}
-	status, err := t.library.SaveRequest(ctx, raw)
+	stored, status, err = t.library.SaveRequest(ctx, raw, false)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"name": strings.TrimSpace(args.Name), "method": service + "/" + method, "status": status}, nil
+	return reply(stored, status), nil
 }
 
 func (t *tools) reloadSchema(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (any, error) {

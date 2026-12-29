@@ -8456,6 +8456,14 @@ window.initGRPCForm = function(cfg) {
 
     // Builds the finish request: the flow's request body with mapped fields
     // filled in. leaves maps request paths to their schema leaves.
+    // Whether a string or key in v has a {{variable}}.
+    function hasVariable(v) {
+        if (typeof v === "string") {
+            return v.search(VAR_RE) >= 0;
+        }
+        return !!v && typeof v === "object" && Object.entries(v).some(([k, x]) => hasVariable(k) || hasVariable(x));
+    }
+
     function buildFinishRequest(kind, f, beginMsg, credential, leaves) {
         const data = JSON.parse(JSON.stringify(isUnset(f.finish.request && f.finish.request.data) ? {} : f.finish.request.data));
         const problems = [];
@@ -8481,6 +8489,12 @@ window.initGRPCForm = function(cfg) {
                     if (src.from === "response") {
                         problems.push(path + ": the begin response has no " + src.path);
                     }
+                    continue;
+                }
+                // the variables in the request are filled in later, and the
+                // server must not be able to ask for one
+                if (src.from === "response" && hasVariable(v)) {
+                    problems.push(path + ": the begin response has a {{variable}} at " + src.path);
                     continue;
                 }
             }
@@ -11271,6 +11285,19 @@ window.initGRPCForm = function(cfg) {
             h("summary", null, icon("chevron-down", 14, "chevron"), title), codeBlock(showHidden(text)));
     }
 
+    // Variables of the assistant's environment, with the values that are sent.
+    // Those of secret ones only show when opened.
+    function askVariables(list) {
+        if (!list || !list.length) {
+            return null;
+        }
+        return [h("div", {class: "md-title", text: "Values the assistant has saved"}), list.map(v => {
+            const name = "{{" + showHidden(v.name) + "}}";
+            return v.secret || v.value.length > 200 ? askDefinition(name + (v.secret ? " (secret)" : ""), v.value)
+                : h("div", {class: "text-sm ask-use"}, h("code", {class: "mono", text: name}), " is ", h("span", {class: "mono", text: showHidden(v.value)}));
+        })];
+    }
+
     // The part of the card that says what a run of a flow does.
     function askFlowBody(ap) {
         const f = ap.flow;
@@ -11289,7 +11316,8 @@ window.initGRPCForm = function(cfg) {
                 c.passkeyFlow && f.type !== "passkey" ? h("span", {class: "muted text-sm", text: " in the passkey flow " + showHidden(c.passkeyFlow)}) : null,
                 c.missing ? h("span", {class: "muted text-sm", text: " (not on this server)"}) : null,
                 c.uses.map(u => h("div", {class: "text-sm ask-use"}, useText(u)))])),
-            f.uses.length ? list("Generated values", f.uses.map(useText)) : null,
+            f.uses.length ? list("Also", f.uses.map(useText)) : null,
+            askVariables(f.variables),
             f.asks.length ? list("Asks the assistant for", f.asks.map(showHidden)) : null,
             h("p", {class: "muted text-sm", text: !f.saves.length ? "Saves no variables."
                 : f.keeps ? "Saves " + names(f.saves) + " in the assistant's environment " + showHidden(ap.environment) + "."
@@ -11350,6 +11378,7 @@ window.initGRPCForm = function(cfg) {
                     h("summary", null, icon("chevron-down", 14, "chevron"), plural(headers.length, "header")),
                     h("div", {class: "kv-wrap"}, h("table", {class: "kv-table"}, headers))) : null,
                 saves.length ? [h("div", {class: "md-title", text: "Saves in " + envName}), h("ul", {class: "ask-list text-sm"}, saves)] : null,
+                askVariables(ap.variables),
         ];
         const el = h("section", {class: "ask", "aria-label": "An assistant wants to " + wants.what},
             h("div", {class: "ask-head"}, icon("bot", 16),

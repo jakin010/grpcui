@@ -492,22 +492,25 @@ func CheckSavedRequest(raw json.RawMessage) error {
 
 // SaveRequest saves a request in the format of export files. If the name is
 // taken by another request of the same method, it gets a number; if the same
-// request is already there, status is ImportSkipped.
-func (s *Store) SaveRequest(ctx context.Context, raw json.RawMessage) (status string, err error) {
+// request is already there, the status is ImportSkipped. With dryRun, it only
+// says what it would do.
+func (s *Store) SaveRequest(ctx context.Context, raw json.RawMessage, dryRun bool) (stored, status string, err error) {
 	v, err := parseSavedRequest(raw)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	_, skipped, renamed, err := s.importSaved(ctx, []validSavedRequest{v})
+	_, skipped, renamed, stored, err := s.importSavedAs(ctx, []validSavedRequest{v}, dryRun)
 	switch {
 	case err != nil:
-		return "", err
+		return "", "", err
 	case skipped > 0:
-		return ImportSkipped, nil
+		return v.name, ImportSkipped, nil
 	}
-	s.changed("library")
+	if !dryRun {
+		s.changed("library")
+	}
 	if renamed > 0 {
-		return ImportRenamed, nil
+		return stored, ImportRenamed, nil
 	}
-	return ImportAdded, nil
+	return stored, ImportAdded, nil
 }

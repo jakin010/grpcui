@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -91,18 +92,18 @@ type flowDef struct {
 	raws     []json.RawMessage
 }
 
-// readFlows returns all flows. Those that can't be read are left out.
-func (t *tools) readFlows(ctx context.Context) ([]*flowDef, error) {
+// readFlows returns all flows, and the names of those that can't be read.
+func (t *tools) readFlows(ctx context.Context) (out []*flowDef, unreadable []string, _ error) {
 	pks, rpcs, err := t.library.Flows(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var out []*flowDef
 	byID := map[int64]*flowDef{}
 	var all []*flows.PasskeyFlow
 	for _, f := range pks {
 		p := &flows.PasskeyFlow{ID: f.ID, Name: f.Name, Kind: f.Kind}
 		if json.Unmarshal(f.Flow, &p.PasskeyDef) != nil {
+			unreadable = append(unreadable, f.Name)
 			continue
 		}
 		d := &flowDef{kind: typePasskey, id: f.ID, name: f.Name, raw: f.Flow, passkey: p}
@@ -113,6 +114,7 @@ func (t *tools) readFlows(ctx context.Context) ([]*flowDef, error) {
 	for _, f := range rpcs {
 		d := &flowDef{kind: typeRPC, id: f.ID, name: f.Name, raw: f.Flow, rpc: &flows.Flow{}}
 		if json.Unmarshal(f.Flow, d.rpc) != nil {
+			unreadable = append(unreadable, f.Name)
 			continue
 		}
 		for i := range d.rpc.Steps {
@@ -127,7 +129,7 @@ func (t *tools) readFlows(ctx context.Context) ([]*flowDef, error) {
 		}
 		out = append(out, d)
 	}
-	return out, nil
+	return out, unreadable, nil
 }
 
 type whichFlow struct {
@@ -137,7 +139,7 @@ type whichFlow struct {
 }
 
 func (t *tools) findFlow(ctx context.Context, w whichFlow) (*flowDef, error) {
-	all, err := t.readFlows(ctx)
+	all, unreadable, err := t.readFlows(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -149,6 +151,9 @@ func (t *tools) findFlow(ctx context.Context, w whichFlow) (*flowDef, error) {
 	}
 	switch len(found) {
 	case 0:
+		if slices.Contains(unreadable, strings.TrimSpace(w.Flow)) {
+			return nil, toolErrorf("invalid_request", "The flow %s has a part of the wrong type, so it can't be used here. The user can edit it in grpcui.", brief(w.Flow))
+		}
 		return nil, toolErrorf("unknown_flow", "There is no such flow %s. Use list_flows.", brief(w.Flow))
 	case 1:
 		return found[0], nil
@@ -156,29 +161,33 @@ func (t *tools) findFlow(ctx context.Context, w whichFlow) (*flowDef, error) {
 	return nil, toolErrorf("ambiguous_flow", "There are %d flows named %s. Give type and id too; see list_flows.", len(found), brief(w.Flow))
 }
 
-// calls returns the RPCs that the flow can call, in order, with the name of
-// the passkey flow each belongs to, if any.
-func (f *flowDef) calls() (calls []flows.Call, passkeyFlow []string) {
+// flowCall is an RPC that a flow can call.
+type flowCall struct {
+	flows.Call
+	passkeyFlow string                  // that it belongs to, if any
+	result      map[string]flows.Source // more to put in the request, by path
+}
+
+// calls returns the RPCs that the flow can call, in order.
+func (f *flowDef) calls() (calls []flowCall) {
 	add := func(p *flows.PasskeyFlow) {
-		calls = append(calls, p.Begin, p.Finish)
-		passkeyFlow = append(passkeyFlow, p.Name, p.Name)
+		calls = append(calls, flowCall{p.Begin, p.Name, nil}, flowCall{p.Finish, p.Name, p.Result})
 	}
 	if f.passkey != nil {
 		add(f.passkey)
-		return calls, passkeyFlow
+		return calls
 	}
 	for i := range f.rpc.Steps {
 		switch st := &f.rpc.Steps[i]; st.Type {
 		case "rpc":
-			calls = append(calls, st.Call)
-			passkeyFlow = append(passkeyFlow, "")
+			calls = append(calls, flowCall{st.Call, "", nil})
 		case "passkey":
 			if p := st.PasskeyFlow(f.passkeys); p != nil {
 				add(p)
 			}
 		}
 	}
-	return calls, passkeyFlow
+	return calls
 }
 
 // needsBrowser returns the name of a passkey flow that only a browser can
@@ -221,6 +230,9 @@ type preparedFlow struct {
 	uses          []string // for the permission
 	permission    *storage.Permission
 	passkeyID     int64
+	// settings are those that the run uses: the ones the card was made with,
+	// whatever changes meanwhile.
+	settings *snapshot
 }
 
 // flowView is what the user is shown about a run.
@@ -235,9 +247,12 @@ type flowView struct {
 	// they are kept in the environment after it.
 	Saves []string `json:"saves"`
 	Keeps bool     `json:"keeps"`
-	// Generated are uses of secrets in generated values.
-	Uses       []string `json:"uses"`
-	Definition string   `json:"definition"`
+	// Uses are those of generated values, lists to choose from and headers
+	// that the flow adds to later calls.
+	Uses []string `json:"uses"`
+	// Variables are those of the assistant's environment that it uses.
+	Variables  []variableView `json:"variables"`
+	Definition string         `json:"definition"`
 }
 
 type flowCallView struct {
@@ -274,54 +289,126 @@ func (f *preparedFlow) describe(v *approvalView) {
 
 // prepareFlow works out all that the user is shown about a run.
 func (t *tools) prepareFlow(client string, def *flowDef, s *snapshot, keeps bool, passkeyID int64) *preparedFlow {
-	f := &preparedFlow{client: client, def: def, keeps: keeps, passkeyID: passkeyID}
+	f := &preparedFlow{client: client, def: def, keeps: keeps, passkeyID: passkeyID, settings: s}
 	f.environmentID, f.environment = s.environment()
 	f.view = flowView{Name: def.name, Type: def.kind, Keeps: keeps, Calls: []flowCallView{}, Asks: []string{}, Saves: []string{}, Uses: []string{},
-		Definition: t.definitionText(def)}
+		Variables: []variableView{}, Definition: t.definitionText(def)}
 
-	// variables that the flow sets itself aren't those of the user
-	vars := s.vars()
+	vars, ownVars := s.vars(), s.ownVars()
+	setByFlow := map[string]bool{}    // variables of steps
+	headerOfFlow := map[string]bool{} // headers that steps add
+	generated := map[string]bool{}
+	uses := []string{"flow:" + def.hash()}
+	// mentions notes the assistant's variables in a text of the flow. One that
+	// the flow sets itself isn't part of the permission, or the second run
+	// would ask again because of what the first one saved.
+	mentions := func(text string) {
+		for _, n := range reqvars.Names(text) {
+			v, ok := ownVars[n]
+			if !ok || generated[n] || slices.Contains(f.view.Variables, v) {
+				continue
+			}
+			f.view.Variables = append(f.view.Variables, v)
+			if !setByFlow[n] {
+				uses = append(uses, "own:"+n)
+			}
+		}
+	}
+
+	others := ownVars // without those that the flow sets
 	if def.rpc != nil {
+		for i := range def.rpc.Steps {
+			st := &def.rpc.Steps[i]
+			if st.Type == "input" {
+				setByFlow[st.Var] = true
+			}
+			for _, ex := range st.Extract {
+				setByFlow[ex.Var] = true
+				headerOfFlow[reqvars.HeaderKey(ex.Header)] = true
+			}
+		}
+		others = maps.Clone(ownVars)
+		maps.DeleteFunc(others, func(n string, _ variableView) bool { return setByFlow[n] })
+		// these are set before the first step, so they always win
 		for _, g := range def.rpc.Generate {
+			mentions(g.Value)
 			for _, n := range vars.Text(g.Value).Secrets {
 				f.view.Uses = append(f.view.Uses, "secret:"+n+"@body:{{"+g.Var+"}}")
 			}
 			f.view.saves(g.Var, g.SaveTo)
-		}
-		for _, g := range def.rpc.Generate {
 			delete(vars, g.Var)
+			generated[g.Var] = true
+		}
+		// The others may not be set yet when a call uses them, so the user's
+		// secrets of the same name still count.
+		for n := range setByFlow {
+			if _, ok := ownVars[n]; ok {
+				delete(vars, n)
+			}
 		}
 		for i := range def.rpc.Steps {
 			st := &def.rpc.Steps[i]
 			for _, ex := range st.Extract {
-				delete(vars, ex.Var)
 				f.view.saves(ex.Var, ex.SaveTo)
+				key := reqvars.HeaderKey(ex.Header)
+				if key == "" {
+					continue
+				}
+				f.view.Uses = append(f.view.Uses, "header:"+key)
+				mentions(ex.Prefix)
+				for _, n := range vars.Text(ex.Prefix).Secrets {
+					f.view.Uses = append(f.view.Uses, "secret:"+n+"@header:"+key)
+				}
 			}
 			if st.Type != "input" {
 				continue
 			}
-			delete(vars, st.Var)
 			f.view.saves(st.Var, st.SaveTo)
 			ask := st.Label
 			if ask == "" {
 				ask = "Value for {{" + st.Var + "}}"
 			}
 			f.view.Asks = append(f.view.Asks, ask)
+			mentions(st.Label)
+			if st.Choices != nil {
+				from := st.Choices.From
+				if !strings.Contains(from, "{{") {
+					from = "{{" + strings.TrimSpace(from) + "}}"
+				}
+				mentions(from)
+				for _, n := range vars.Text(from).Secrets {
+					f.view.Uses = append(f.view.Uses, "secret:"+n+"@body:{{"+st.Var+"}}")
+				}
+			}
 		}
+		slices.Sort(f.view.Uses)
+		f.view.Uses = slices.Compact(f.view.Uses)
 	}
-	calls, passkeyFlow := def.calls()
-	for i, c := range calls {
-		v := flowCallView{Method: c.FullName(), PasskeyFlow: passkeyFlow[i], Uses: []string{}}
-		_, err := t.prepare.findMethod(v.Method)
+
+	for _, c := range def.calls() {
+		v := flowCallView{Method: c.FullName(), PasskeyFlow: c.passkeyFlow, Uses: []string{}}
+		md, err := t.prepare.findMethod(v.Method)
 		v.Missing = err != nil
+		mentions(plainText(c.Data()))
 		res, _ := vars.JSON(c.Data())
 		for _, u := range res.Secrets {
 			v.Uses = append(v.Uses, "secret:"+u.Name+"@"+u.Place)
+		}
+		for path, src := range c.result {
+			if src.From != "value" {
+				continue
+			}
+			mentions(plainText(src.Value))
+			res, _ := vars.JSON(src.Value)
+			for _, u := range res.Secrets {
+				v.Uses = append(v.Uses, "secret:"+u.Name+"@body:"+path)
+			}
 		}
 		for _, h := range c.Request.Metadata {
 			if !h.On() {
 				continue
 			}
+			mentions(h.Name + " " + h.Value)
 			for _, n := range vars.Text(h.Name).Secrets {
 				v.Uses = append(v.Uses, "secret:"+n+"@header:{name}")
 			}
@@ -329,6 +416,20 @@ func (t *tools) prepareFlow(client string, def *flowDef, s *snapshot, keeps bool
 				v.Uses = append(v.Uses, "secret:"+n+"@header:"+reqvars.HeaderKey(h.Name))
 			}
 			v.Uses = append(v.Uses, "header:"+reqvars.HeaderKey(h.Name))
+		}
+		if md != nil {
+			// what the assistant's environment adds or changes
+			service, method := splitMethod(md)
+			for _, h := range reqvars.Resolve(s.chain(service, method)) {
+				if h.Source == fromEnvironment && headerOfFlow[reqvars.HeaderKey(h.Name)] {
+					continue
+				}
+				inherited := s.inheritedUses(h, vars, others)
+				if len(inherited) > 0 {
+					mentions(h.Name + " " + h.Value)
+				}
+				v.Uses = append(v.Uses, inherited...)
+			}
 		}
 		slices.Sort(v.Uses)
 		v.Uses = slices.Compact(v.Uses)
@@ -339,25 +440,36 @@ func (t *tools) prepareFlow(client string, def *flowDef, s *snapshot, keeps bool
 		}
 	}
 
-	f.uses = append(f.uses, "flow:"+def.hash())
 	for _, u := range f.view.Uses {
-		f.uses = append(f.uses, "in:"+u)
+		uses = append(uses, "in:"+u)
 	}
 	for _, c := range f.view.Calls {
 		for _, u := range c.Uses {
-			f.uses = append(f.uses, "in:"+c.Method+":"+u)
+			uses = append(uses, "in:"+c.Method+":"+u)
 		}
 	}
-	slices.Sort(f.uses)
-	f.uses = slices.Compact(f.uses)
+	slices.Sort(uses)
+	f.uses = slices.Compact(uses)
 	rule, _ := f.rule()
+	hash := "flow:" + def.hash()
 	for _, perm := range s.Permissions {
 		if perm.Service == rule.Service && perm.Method == rule.Method {
 			f.permission = &perm
 		}
 	}
-	f.view.Changed = f.permission != nil && !f.covered()
+	f.view.Changed = f.permission != nil && !slices.Contains(f.permission.Uses, hash)
 	return f
+}
+
+// plainText returns the strings and keys of a JSON value, one per line, as
+// they are when variables are filled in.
+func plainText(raw json.RawMessage) string {
+	var out strings.Builder
+	_, _ = rewriteJSON(raw, false, func(s string) string {
+		out.WriteString(s + "\n")
+		return s
+	}, func(string) (string, bool) { return "", false })
+	return out.String()
 }
 
 func (v *flowView) saves(name, saveTo string) {
@@ -645,10 +757,13 @@ func (r *flowRun) hostError(err error) error {
 }
 
 func (r *flowRun) snapshot(ctx context.Context) (*snapshot, error) {
-	s, err := r.t.prepare.snapshotIn(ctx, r.f.environmentID)
-	if err != nil {
+	// the user may have made new secrets meanwhile, which must be hidden too
+	if _, err := r.t.prepare.snapshot(ctx); err != nil {
 		return nil, r.hostError(err)
 	}
+	copied := *r.f.settings
+	s := &copied
+	s.own = slices.Clone(s.own)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, h := range r.headers {
@@ -702,6 +817,10 @@ func (r *flowRun) Call(ctx context.Context, c flows.Call, data json.RawMessage, 
 	call := &preparedCall{client: r.f.client, md: md, flow: r.f.def.name}
 	if err := r.t.prepare.build(s, call, args); err != nil {
 		rep := fail(err)
+		if passkeyFlow != "" {
+			// a value of the begin response can be in it
+			rep.Err.Safe = "The request doesn't fit " + md.GetInputType().GetFullyQualifiedName() + "."
+		}
 		rep.Missing = call.missing
 		return rep
 	}
@@ -760,6 +879,9 @@ func (r *flowRun) Ask(ctx context.Context, q flows.Question) (flows.Answer, erro
 }
 
 func (r *flowRun) SetVariable(ctx context.Context, v flows.Variable) error {
+	// what the user didn't let the assistant see must not be shown by a later
+	// call that uses the variable either
+	v.Secret = v.Secret || v.FromResponse && !r.g.showValues
 	if v.Secret {
 		r.t.redact.addSecret(v.Value, "{{"+v.Name+"}}")
 	}
@@ -824,7 +946,7 @@ func (r *flowRun) Passkeys(ctx context.Context, rpID string) ([]flows.Passkey, e
 
 func (r *flowRun) passkeyError(err error) error {
 	if storage.PasskeyProblem(err) {
-		return &flows.Error{Text: err.Error(), Safe: err.Error()}
+		return &flows.Error{Text: err.Error(), Safe: "grpcui can't use a passkey with the options of this flow."}
 	}
 	return r.hostError(err)
 }
@@ -984,7 +1106,10 @@ func (r *flowRun) reply() *flowReplyView {
 			x.Then = red.String(x.Then)
 		}
 		if s.Passkey != nil {
-			p := r.t.passkeyView(*s.Passkey)
+			p := passkeyView{ID: s.Passkey.ID}
+			if values { // the server may have chosen the names
+				p = r.t.passkeyView(*s.Passkey)
+			}
 			x.Passkey = &p
 		}
 		if values {
@@ -1050,8 +1175,8 @@ func (r *flowRun) questionView(q *flows.Question) *questionView {
 
 type passkeyView struct {
 	ID       int64  `json:"id"`
-	RPID     string `json:"rp_id"`
-	User     string `json:"user"`
+	RPID     string `json:"rp_id,omitempty"`
+	User     string `json:"user,omitempty"`
 	LastUsed string `json:"last_used,omitempty"`
 }
 
@@ -1107,8 +1232,7 @@ func (f *flowDef) listed() listedFlow {
 	} else {
 		l.Steps = len(f.rpc.Steps)
 	}
-	calls, _ := f.calls()
-	for _, c := range calls {
+	for _, c := range f.calls() {
 		if n := c.FullName(); !slices.Contains(l.Methods, n) {
 			l.Methods = append(l.Methods, n)
 		}
@@ -1121,7 +1245,7 @@ func (t *tools) listFlows(ctx context.Context, _ *mcp.CallToolRequest, args whic
 		return nil, err
 	}
 	if args.Flow == "" {
-		all, err := t.readFlows(ctx)
+		all, unreadable, err := t.readFlows(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1131,7 +1255,11 @@ func (t *tools) listFlows(ctx context.Context, _ *mcp.CallToolRequest, args whic
 				out = append(out, f.listed())
 			}
 		}
-		return t.redacted(map[string]any{"flows": out})
+		res := map[string]any{"flows": out}
+		if len(unreadable) > 0 {
+			res["unreadable"] = unreadable
+		}
+		return t.redacted(res)
 	}
 	f, err := t.findFlow(ctx, args)
 	if err != nil {
@@ -1151,7 +1279,7 @@ func (t *tools) listFlows(ctx context.Context, _ *mcp.CallToolRequest, args whic
 		d.PasskeyFlows = append(d.PasskeyFlows, p.Name)
 	}
 	for _, g := range f.rpc.Generate {
-		d.Generated = append(d.Generated, map[string]string{"variable": g.Var, "value": g.Value})
+		d.Generated = append(d.Generated, map[string]string{"variable": g.Var, "value": hideLiteral(g.Var, g.Value)})
 	}
 	for i := range f.rpc.Steps {
 		d.StepList = append(d.StepList, describeStep(f, i))

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -41,20 +42,56 @@ func (t *tools) ownEnvironment(ctx context.Context, name string, change bool) (*
 	if name = strings.TrimSpace(name); name == "" || len(name) > maxName {
 		return nil, nil, toolErrorf("invalid_request", "The environment needs a name of at most %d bytes.", maxName)
 	}
+	t.inUse.mu.Lock()
+	defer t.inUse.mu.Unlock()
 	env, created, err := t.library.AssistantEnvironment(ctx, name, true)
-	if err == nil && change {
-		err = t.library.CheckAssistantEnvironment(ctx, env.ID)
-	}
 	if err != nil {
 		return nil, nil, environmentError(name, err)
 	}
-	return &env, func() {
-		if created {
+	if t.inUse.byID == nil {
+		t.inUse.byID = map[int64]*environmentUsers{}
+	}
+	u := t.inUse.byID[env.ID]
+	if u == nil {
+		u = &environmentUsers{}
+		t.inUse.byID[env.ID] = u
+	}
+	u.count++
+	u.created = u.created || created
+	unused := func() {
+		if u.count--; u.count > 0 {
+			return
+		}
+		delete(t.inUse.byID, env.ID)
+		if u.created {
 			if err := t.library.RemoveUnusedEnvironment(context.WithoutCancel(ctx), env.ID); err != nil {
 				internal.LogErrorf("failed to remove an unused environment: %v", err)
 			}
 		}
+	}
+	if change {
+		if err := t.library.CheckAssistantEnvironment(ctx, env.ID); err != nil {
+			unused()
+			return nil, nil, environmentError(name, err)
+		}
+	}
+	return &env, func() {
+		t.inUse.mu.Lock()
+		defer t.inUse.mu.Unlock()
+		unused()
 	}, nil
+}
+
+// environmentUse counts the calls and runs that use each environment, so that
+// a new one isn't removed while another call still needs it.
+type environmentUse struct {
+	mu   sync.Mutex
+	byID map[int64]*environmentUsers
+}
+
+type environmentUsers struct {
+	count   int
+	created bool // by one of them
 }
 
 // snapshotFor returns the user's settings, or those with an environment of
@@ -130,8 +167,9 @@ func flowReply(res *grpcui.InvocationResult) flows.Reply {
 }
 
 // saveValues saves what the call asked for. It makes the redactor know the
-// values that the assistant must not see.
-func (t *tools) saveValues(ctx context.Context, call *preparedCall, res *grpcui.InvocationResult) (saved []savedValue, failed []notSaved) {
+// values that the assistant must not see: also those that the user didn't let
+// it see in the answer.
+func (t *tools) saveValues(ctx context.Context, call *preparedCall, res *grpcui.InvocationResult, showValues bool) (saved []savedValue, failed []notSaved) {
 	ctx = context.WithoutCancel(ctx)
 	rep := flowReply(res)
 	for _, s := range call.save {
@@ -144,15 +182,16 @@ func (t *tools) saveValues(ctx context.Context, call *preparedCall, res *grpcui.
 			failed = append(failed, notSaved{s.Variable, "The answer has nothing there."})
 			continue
 		}
-		if s.secretly() {
+		secret := s.secretly() || !showValues
+		if secret {
 			t.redact.addSecret(value, "{{"+s.Variable+"}}")
 		}
-		if err := t.library.SetAssistantVariable(ctx, call.environmentID, s.Variable, value, s.secretly()); err != nil {
+		if err := t.library.SetAssistantVariable(ctx, call.environmentID, s.Variable, value, secret); err != nil {
 			e := t.toToolError("invoke_method", environmentError(call.environment, err))
 			failed = append(failed, notSaved{s.Variable, e.Message})
 			continue
 		}
-		saved = append(saved, savedValue{s.Variable, s.secretly()})
+		saved = append(saved, savedValue{s.Variable, secret})
 	}
 	return saved, failed
 }

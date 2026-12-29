@@ -73,7 +73,7 @@ type library interface {
 	Flows(ctx context.Context) ([]storage.PasskeyFlow, []storage.RPCFlow, error)
 	ImportFlows(ctx context.Context, in storage.FlowImport, dryRun bool, expect []storage.ImportedFlow) ([]storage.ImportedFlow, error)
 	SavedRequests(ctx context.Context) ([]storage.SavedRequest, error)
-	SaveRequest(ctx context.Context, raw json.RawMessage) (status string, err error)
+	SaveRequest(ctx context.Context, raw json.RawMessage, dryRun bool) (stored, status string, err error)
 
 	Passkeys(ctx context.Context) ([]storage.Passkey, error)
 	CreatePasskey(ctx context.Context, opts webauthn.CreationOptions, origin string) (storage.Passkey, json.RawMessage, error)
