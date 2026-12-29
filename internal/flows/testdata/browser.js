@@ -52,7 +52,7 @@ class El {
 const ctx = {console, btoa, atob, TextEncoder, URL, performance, setTimeout, clearTimeout, Math: Object.create(Math), El};
 vm.createContext(ctx);
 vm.runInContext(`
-const debug = false, ROOT = new El("root", {}, []), metadataURI = "metadata", invokeURI = "invoke", window = {location: {origin: "http://x"}};
+const debug = false, ROOT = new El("root", {}, []), metadataURI = "metadata", invokeURI = "invoke", uploadURI = "upload", window = {location: {origin: "http://x"}};
 const schemaCache = new Map();
 const state = {service: "", method: "", requestRows: [], skipInherited: new Set(), inheritOff: false};
 let mdScopes = {}, defaultMetadata = [], environments = [], activeEnvId = 2, flows = [], passkeys = [], rpcFlows = [], flowSeq = 0;
@@ -64,6 +64,7 @@ const qsa = () => [];
 const passkeysAvailable = () => true, settingsForSending = async () => null;
 const historyContext = () => ({}), historyResponseData = () => ({}), addHistory = () => {};
 const hasMethod = (s, m) => (s + "." + m) in sc.schemas;
+const storage = {getJSON: (k, other) => other, set() {}};
 const reloadPasskeys = async () => { passkeys = sc.passkeys || []; };
 // answers go where the form would be
 function qs(sel, root) {
@@ -75,6 +76,13 @@ function qs(sel, root) {
     }
     return {appendChild(form) {
         const inputs = form.all().filter(x => x.tag === "input");
+        const picker = inputs.find(x => x.type === "file");
+        if (picker) {
+            log({ask: form.all().find(x => x.class === "dlg-label").text, options: null, file: true});
+            picker.files = [answers.shift()];
+            setTimeout(() => picker.files[0] ? form.on.submit({preventDefault() {}}) : form.all().find(x => x.class === "btn btn-ghost btn-sm").click(), 0);
+            return;
+        }
         const list = form.all().filter(x => x.class && String(x.class).includes("flow-input-choice"));
         const first = x => x.kids[1].kids[0].text;
         log({ask: form.all().find(x => x.class === "dlg-label").text, options: list.length ? list.map(first) : null});
@@ -98,7 +106,10 @@ const choosePasskey = async cands => {
     const a = answers.shift();
     return cands.find(c => c.id === a) || null;
 };
-const stepRow = title => ({el: new El("li", {}, []), add() {}, set(state) {
+// no row of a flow that uploads may show this
+const checkShown = (...shown) => JSON.stringify(shown).includes("SIGSIG") && log({leak: shown});
+const stepRow = title => ({el: new El("li", {}, []), add: checkShown, set(state, ...shown) {
+    checkShown(shown);
     this.el.dataset.state = state;
     const m = /^(\\d+)\\. /.exec(title);
     if (m && !["pending", "running", "waiting"].includes(state)) {
@@ -106,12 +117,15 @@ const stepRow = title => ({el: new El("li", {}, []), add() {}, set(state) {
     }
 }});
 const passkeySteps = () => ({begin: stepRow(""), sign: stepRow(""), finish: stepRow(""), save: stepRow("")});
-const setVariable = async (where, name, value) => { log({set: name, value: value, to: where}); return where; };
+const setVariable = async (where, name, value, secret) => { log(Object.assign({set: name, value: value, to: where}, sc.uploads.length ? {secret: !!secret} : {})); return where; };
 const useVarAsHeader = async (name, prefix, v) => {
     const rows = scopeRows("global").filter(r => r.name.toLowerCase() !== name.toLowerCase());
     mdScopes.global = rows.concat([{name: name, value: prefix + "{{" + v + "}}", enabled: true}]);
 };
 async function api(uri, opts) {
+    if (uri === "upload/check") {
+        return {listed: true, origin: "http://x"};
+    }
     if (uri.startsWith("metadata")) {
         return sc.schemas[decodeURIComponent(uri.split("=")[1])];
     }
@@ -132,8 +146,14 @@ async function storageAPI(path, opts) {
     log({passkey: (opts || {}).method + " " + path});
 }
 ${code}
+fileSums = async () => ({sha256: "s", sha256_base64: "sb", md5: "m", md5_base64: "mb"});
+sendFile = async (spec, file) => {
+    log({upload: spec.method + " " + spec.url, file: file.name, from: spec.headersFrom, headers: spec.headers.map(m => [m.name, m.value])});
+    const r = sc.uploads.shift();
+    return {error: r.error, code: r.code, message: r.message || undefined, raw: {headers: r.headers || [], trailers: []}};
+};
 this.run = async s => {
-    sc = s; trace = []; replies = JSON.parse(JSON.stringify(s.replies || {})); answers = (s.answers || []).slice();
+    sc = Object.assign({}, s, {uploads: (s.uploads || []).slice()}); trace = []; replies = JSON.parse(JSON.stringify(s.replies || {})); answers = (s.answers || []).slice();
     mdScopes = JSON.parse(JSON.stringify(s.scopes || {}));
     environments = [{id: 1, global: true, vars: []}, {id: 2, name: "dev", vars: s.vars || []}];
     flows = s.passkeyFlows || [];
@@ -143,10 +163,13 @@ this.run = async s => {
     return trace;
 };
 this.violations = (v, inError) => findViolations(v, inError);
+this.hideQueries = hideQueries;
+this.hideQuery = hideQuery;
 `, ctx);
 (async () => {
     const f = JSON.parse(input);
-    const out = {traces: [], violations: f.violations.map(v => ctx.violations(v.value, v.inError))};
+    const out = {traces: [], violations: f.violations.map(v => ctx.violations(v.value, v.inError)),
+        addresses: f.addresses.flatMap(a => [ctx.hideQueries(a, false), ctx.hideQueries(a, true), ctx.hideQuery(a)])};
     for (const s of f.scenarios) {
         out.traces.push(await ctx.run(Object.assign({schemas: f.schemas}, s)));
     }

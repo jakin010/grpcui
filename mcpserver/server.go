@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -45,6 +46,7 @@ type Server struct {
 	opts   Options
 	store  *storage.Store
 	events *events
+	files  *folder
 
 	mu        sync.Mutex
 	approvals *approvals // nil until Attach
@@ -59,7 +61,11 @@ func New(store *storage.Store, opts Options) (*Server, error) {
 	if store == nil {
 		return nil, errors.New("the MCP server needs a database")
 	}
-	s := &Server{opts: opts, store: store, events: newEvents()}
+	files, err := openFolder(opts.FilesDir)
+	if err != nil {
+		return nil, fmt.Errorf("can't open the folder with files for the assistant: %w", err)
+	}
+	s := &Server{opts: opts, store: store, events: newEvents(), files: files}
 	store.OnChange(func(topic string) {
 		if topic == topicSettings {
 			// deleting an environment removes permissions
@@ -106,6 +112,7 @@ func (s *Server) Attach(host standalone.MCPHost) (mcpHandler, ui http.Handler) {
 		redact:   redact,
 		requests: reqs,
 		allowAll: s.opts.AllowAll,
+		files:    s.files,
 	}
 	about := instructions
 	if s.opts.AllowAll {
@@ -173,6 +180,7 @@ func (s *Server) Close() {
 		a.close()
 	}
 	s.events.close()
+	s.files.close()
 }
 
 // checkRequest keeps out web pages, and those without the token. If there is

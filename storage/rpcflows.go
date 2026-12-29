@@ -67,7 +67,15 @@ func parseRPCFlow(raw json.RawMessage) (validRPCFlow, error) {
 			// by name (in exported files)
 			PasskeyFlowID   int64  `json:"passkeyFlowId"`
 			PasskeyFlowName string `json:"passkeyFlow"`
-			Extract         []struct {
+			// an upload step sends the file that the step with this id asks for
+			File    string `json:"file"`
+			URL     string `json:"url"`
+			Headers []struct {
+				Name  string `json:"name"`
+				Value string `json:"value"`
+			} `json:"headers"`
+			HeadersFrom string `json:"headersFrom"`
+			Extract     []struct {
 				Var    string `json:"var"`
 				From   string `json:"from"`
 				SaveTo string `json:"saveTo"`
@@ -98,7 +106,7 @@ func parseRPCFlow(raw json.RawMessage) (validRPCFlow, error) {
 			return v, fmt.Errorf(`generated value %d: saveTo must be "flow", "env" or "global"`, i+1)
 		}
 	}
-	ids := map[string]bool{}
+	ids, choosesFile := map[string]bool{}, map[string]bool{}
 	for i, st := range *body.Steps {
 		if st.ID == "" {
 			continue
@@ -106,7 +114,7 @@ func parseRPCFlow(raw json.RawMessage) (validRPCFlow, error) {
 		if ids[st.ID] {
 			return v, fmt.Errorf("step %d: id %q is used twice", i+1, st.ID)
 		}
-		ids[st.ID] = true
+		ids[st.ID], choosesFile[st.ID] = true, st.Type == "file"
 	}
 	for i, st := range *body.Steps {
 		for j, b := range st.Branches {
@@ -159,8 +167,21 @@ func parseRPCFlow(raw json.RawMessage) (validRPCFlow, error) {
 			if st.PasskeyFlowID <= 0 && strings.TrimSpace(st.PasskeyFlowName) == "" {
 				return v, fmt.Errorf("step %d: passkeyFlowId or passkeyFlow is required", i+1)
 			}
+		case "file":
+			if st.ID == "" {
+				return v, fmt.Errorf("step %d: a file step needs an id", i+1)
+			}
+		case "upload":
+			switch {
+			case !choosesFile[st.File]:
+				return v, fmt.Errorf(`step %d: file must be the id of a step of type "file"`, i+1)
+			case strings.TrimSpace(st.URL) == "":
+				return v, fmt.Errorf("step %d: url must not be empty", i+1)
+			case st.Method != "" && st.Method != "PUT" && st.Method != "POST":
+				return v, fmt.Errorf(`step %d: method must be "PUT" or "POST"`, i+1)
+			}
 		default:
-			return v, fmt.Errorf(`step %d: type must be "rpc", "passkey" or "input"`, i+1)
+			return v, fmt.Errorf(`step %d: type must be "rpc", "passkey", "input", "file" or "upload"`, i+1)
 		}
 		for j, ex := range st.Extract {
 			if strings.TrimSpace(ex.Var) == "" {

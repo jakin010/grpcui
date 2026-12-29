@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 
 	"github.com/fullstorydev/grpcui/internal"
+	"github.com/fullstorydev/grpcui/internal/upload"
 	"github.com/fullstorydev/grpcui/standalone"
 	"github.com/fullstorydev/grpcui/storage"
 )
@@ -36,6 +38,7 @@ func newUI(host standalone.MCPHost, store reader, a *approvals, ans *answers, ev
 	})
 	u.mux.HandleFunc("GET /state", u.getState)
 	u.mux.HandleFunc("POST /approvals/{id}", u.postAnswer)
+	u.mux.HandleFunc("POST /approvals/{id}/file", u.postFile)
 	u.mux.HandleFunc("POST /pause", u.postPause)
 	u.mux.HandleFunc("PUT /permissions/{id}", u.putPermission)
 	u.mux.HandleFunc("DELETE /permissions/{id}", u.deletePermission)
@@ -45,11 +48,13 @@ func newUI(host standalone.MCPHost, store reader, a *approvals, ans *answers, ev
 }
 
 // approvalView is what the user is shown. Kind says which of the fields it
-// has: those of a call, Flow or Import.
+// has: those of a call, Flow, Import, File or Upload.
 type approvalView struct {
 	ID     string       `json:"id"`
-	Kind   string       `json:"kind"` // "call", "flow" or "import"
+	Kind   string       `json:"kind"` // "call", "flow", "import", "file" or "upload"
 	Flow   *flowView    `json:"flow,omitempty"`
+	File   *fileView    `json:"file,omitempty"`
+	Upload *uploadView  `json:"upload,omitempty"`
 	Import []importView `json:"import,omitempty"`
 	Saves  []saveView   `json:"saves,omitempty"`
 	// Variables are secret variables of the assistant's environment.
@@ -134,6 +139,31 @@ func (u *ui) postAnswer(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, map[string]string{"status": "allowed"})
 	}
+}
+
+// postFile takes a file that the user chose in the page, as the body.
+func (u *ui) postFile(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	name, err := url.PathUnescape(r.Header.Get("X-File-Name"))
+	if err != nil || name == "" {
+		http.Error(w, "missing X-File-Name", http.StatusBadRequest)
+		return
+	}
+	if !u.approve.asksForFile(id) {
+		http.Error(w, errNotWaiting.Error(), http.StatusGone)
+		return
+	}
+	o, err := keepFile(name, upload.Moving(w, r).Body)
+	if err != nil {
+		uiError(w, err)
+		return
+	}
+	if err := u.approve.giveFile(id, o); err != nil {
+		o.close()
+		http.Error(w, err.Error(), http.StatusGone)
+		return
+	}
+	writeJSON(w, map[string]string{"status": "allowed"})
 }
 
 func (u *ui) postPause(w http.ResponseWriter, r *http.Request) {

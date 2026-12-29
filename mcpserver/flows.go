@@ -59,13 +59,15 @@ func (t *tools) registerFlowTools(s *mcp.Server) {
 	}, t.runFlow)
 	addTool(t, s, &mcp.Tool{
 		Name:        "continue_flow",
-		Description: "Answer what a run of a flow asks, or stop the run. Give exactly one of value, option, passkey_id and stop.",
+		Description: "Answer what a run of a flow asks, or stop the run. Give exactly one of value, option, passkey_id, file, ask_user and stop.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: &yes, OpenWorldHint: &yes},
 		InputSchema: json.RawMessage(`{"type":"object","additionalProperties":false,"required":["run_id"],"properties":{
 			"run_id":{"type":"string"},
 			"value":{"type":"string","description":"For a question without options. It is used as it is: {{name}} is not filled in."},
 			"option":{"type":"integer","minimum":1,"description":"The number of the option."},
 			"passkey_id":{"type":"integer","minimum":1},
+			"file":{"type":"string","description":"For a question about a file: its path on the computer that grpcui runs on. Either the name of a file in the folder that the question names, or a full path. The user has to allow files outside that folder in grpcui."},
+			"ask_user":{"type":"boolean","description":"For a question about a file: let the user choose one in grpcui."},
 			"stop":{"type":"boolean","description":"Stop the run."}}}`),
 	}, t.continueFlow)
 	addTool(t, s, &mcp.Tool{
@@ -191,6 +193,11 @@ func (f *flowDef) calls() (calls []flowCall) {
 	return calls
 }
 
+// has reports whether the flow has a step of this type.
+func (f *flowDef) has(kind string) bool {
+	return f.rpc != nil && slices.ContainsFunc(f.rpc.Steps, func(st flows.Step) bool { return st.Type == kind })
+}
+
 // settled returns, for each step, the variables that earlier steps have
 // certainly set by then. After a step with branches or one that may fail,
 // nothing is certain, nor is a value that is in a oneof.
@@ -215,7 +222,7 @@ func (f *flowDef) settled(p *preparer) []map[string]bool {
 		}
 		md, _ := p.findMethod(method)
 		for _, ex := range st.Extract {
-			if st.Type == "input" || ex.From == "header" || ex.From == "trailer" || md != nil && !inOneof(md.GetOutputType(), ex.Path) {
+			if st.Type == "input" || st.Type == "file" || ex.From == "header" || ex.From == "trailer" || md != nil && !inOneof(md.GetOutputType(), ex.Path) {
 				now[ex.Var] = true
 			}
 		}
@@ -273,9 +280,10 @@ type flowView struct {
 	Name string `json:"name"`
 	Type string `json:"type"`
 	// Changed says that the user always allowed the flow before it changed.
-	Changed bool           `json:"changed"`
-	Calls   []flowCallView `json:"calls"`
-	Asks    []string       `json:"asks"`
+	Changed bool             `json:"changed"`
+	Calls   []flowCallView   `json:"calls"`
+	Uploads []flowUploadView `json:"uploads"`
+	Asks    []string         `json:"asks"`
 	// Saves are the variables it saves outside the run, and Keeps says whether
 	// they are kept in the environment after it.
 	Saves []string `json:"saves"`
@@ -288,6 +296,13 @@ type flowView struct {
 	// Passes says that later calls can send what earlier answers have.
 	Passes     bool   `json:"passes"`
 	Definition string `json:"definition"`
+}
+
+// flowUploadView is a step that uploads a file.
+type flowUploadView struct {
+	Method string   `json:"method"`
+	URL    string   `json:"url"` // with variables as {{name}}
+	Uses   []string `json:"uses"`
 }
 
 type flowCallView struct {
@@ -326,7 +341,7 @@ func (f *preparedFlow) describe(v *approvalView) {
 func (t *tools) prepareFlow(client string, def *flowDef, s *snapshot, keeps bool, passkeyID int64) *preparedFlow {
 	f := &preparedFlow{client: client, def: def, keeps: keeps, passkeyID: passkeyID, settings: s}
 	f.environmentID, f.environment = s.environment()
-	f.view = flowView{Name: def.name, Type: def.kind, Keeps: keeps, Calls: []flowCallView{}, Asks: []string{}, Saves: []string{}, Uses: []string{},
+	f.view = flowView{Name: def.name, Type: def.kind, Keeps: keeps, Calls: []flowCallView{}, Uploads: []flowUploadView{}, Asks: []string{}, Saves: []string{}, Uses: []string{},
 		Variables: []variableView{}, Definition: t.definitionText(def)}
 
 	find := s.finder()
@@ -352,6 +367,25 @@ func (t *tools) prepareFlow(client string, def *flowDef, s *snapshot, keeps bool
 				uses = append(uses, "own:"+n)
 			}
 		}
+	}
+
+	// the headers that a step sets itself
+	headerUses := func(list []flows.Header) (out []string) {
+		for _, h := range list {
+			if !h.On() {
+				continue
+			}
+			mentions(h.Name + " " + h.Value)
+			out = append(out, find.names(h.Name)...)
+			for _, n := range vars.Text(h.Name).Secrets {
+				out = append(out, find.secret(n, "header:{name}")...)
+			}
+			for _, n := range vars.Text(h.Value).Secrets {
+				out = append(out, find.secret(n, "header:"+reqvars.HeaderKey(h.Name))...)
+			}
+			out = append(out, "header:"+reqvars.HeaderKey(h.Name))
+		}
+		return out
 	}
 
 	if def.rpc != nil {
@@ -409,7 +443,38 @@ func (t *tools) prepareFlow(client string, def *flowDef, s *snapshot, keeps bool
 					f.view.Uses = append(f.view.Uses, find.secret(n, "header:"+key)...)
 				}
 			}
-			if st.Type != "input" {
+			switch st.Type {
+			case "file":
+				ask := "a file"
+				if st.Label != "" {
+					ask += ": " + st.Label
+				}
+				f.view.Asks = append(f.view.Asks, ask)
+				mentions(st.Label)
+				continue
+			case "upload":
+				v := flowUploadView{Method: st.Method, URL: st.URL, Uses: []string{}}
+				if v.Method == "" {
+					v.Method = "PUT"
+				}
+				mentions(st.URL)
+				for _, n := range vars.Text(st.URL).Secrets {
+					v.Uses = append(v.Uses, find.secret(n, "address:")...)
+				}
+				mentions(st.HeadersVariable())
+				for _, n := range vars.Text(st.HeadersVariable()).Secrets {
+					v.Uses = append(v.Uses, find.secret(n, "headers:")...)
+				}
+				v.Uses = append(v.Uses, headerUses(st.Headers)...)
+				for _, u := range v.Uses {
+					uses = append(uses, "in:upload "+st.URL+":"+u)
+				}
+				slices.Sort(v.Uses)
+				v.Uses = slices.Compact(v.Uses)
+				f.view.Uploads = append(f.view.Uploads, v)
+				continue
+			case "input":
+			default:
 				continue
 			}
 			f.view.saves(st.Var, st.SaveTo)
@@ -468,20 +533,7 @@ func (t *tools) prepareFlow(client string, def *flowDef, s *snapshot, keeps bool
 				v.Uses = append(v.Uses, find.secret(u.Name, "body:"+path)...)
 			}
 		}
-		for _, h := range c.Request.Metadata {
-			if !h.On() {
-				continue
-			}
-			mentions(h.Name + " " + h.Value)
-			v.Uses = append(v.Uses, find.names(h.Name)...)
-			for _, n := range vars.Text(h.Name).Secrets {
-				v.Uses = append(v.Uses, find.secret(n, "header:{name}")...)
-			}
-			for _, n := range vars.Text(h.Value).Secrets {
-				v.Uses = append(v.Uses, find.secret(n, "header:"+reqvars.HeaderKey(h.Name))...)
-			}
-			v.Uses = append(v.Uses, "header:"+reqvars.HeaderKey(h.Name))
-		}
+		v.Uses = append(v.Uses, headerUses(c.Request.Metadata)...)
 		for _, u := range v.Uses {
 			uses = append(uses, "in:"+v.Method+":"+u)
 		}
@@ -576,6 +628,9 @@ func (t *tools) runFlow(ctx context.Context, req *mcp.CallToolRequest, args runF
 	if def.rpc != nil && len(def.rpc.Steps) == 0 {
 		return nil, toolErrorf("invalid_request", "This flow has no steps.")
 	}
+	if err := t.checkUploads(def); err != nil {
+		return nil, err
+	}
 	if err := t.prepare.checkServer(); err != nil {
 		return nil, err
 	}
@@ -604,7 +659,7 @@ func (t *tools) runFlow(ctx context.Context, req *mcp.CallToolRequest, args runF
 		return nil, err
 	}
 	f := t.prepareFlow(sessionClient(req.Session), def, s, args.Environment != "", args.PasskeyID)
-	stop := reportProgress(ctx, req, waitingForUser)
+	stop := reportProgress(ctx, req, says(waitingForUser))
 	g, err := t.approve.ask(ctx, f)
 	stop()
 	if err != nil {
@@ -669,6 +724,8 @@ type flowRun struct {
 	vars     []flows.Variable
 	headers  []storage.HeaderRow // to send with the calls of this run
 	question *flows.Question
+	files    []*openFile
+	saying   string // what it does, for progress messages
 	end      *flows.End
 }
 
@@ -707,6 +764,10 @@ func (r *flowRun) run() {
 	r.mu.Lock()
 	r.end = &end
 	r.question = nil
+	for _, o := range r.files {
+		o.close()
+	}
+	r.files = nil
 	r.mu.Unlock()
 	r.t.runs.remove(r.id) // it can't be continued
 	r.wake()
@@ -715,7 +776,14 @@ func (r *flowRun) run() {
 // wait returns the state of the run once it has ended or asks for something.
 // If the assistant goes away, it stops the run.
 func (r *flowRun) wait(ctx context.Context, req *mcp.CallToolRequest) (any, error) {
-	defer reportProgress(ctx, req, "Running the flow")()
+	defer reportProgress(ctx, req, func() string {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.saying != "" {
+			return r.saying
+		}
+		return "Running the flow"
+	})()
 	for {
 		r.mu.Lock()
 		if r.end != nil || r.question != nil {
@@ -743,6 +811,8 @@ type continueArgs struct {
 	Value     *string `json:"value"`
 	Option    int     `json:"option"`
 	PasskeyID int64   `json:"passkey_id"`
+	File      string  `json:"file"`
+	AskUser   bool    `json:"ask_user"`
 	Stop      bool    `json:"stop"`
 }
 
@@ -765,9 +835,18 @@ func (t *tools) continueFlow(ctx context.Context, req *mcp.CallToolRequest, args
 	if err != nil {
 		return nil, err
 	}
+	if q.File && !ans.Stop {
+		stop := reportProgress(ctx, req, says(waitingForUser))
+		ans.File, err = r.chooseFile(ctx, args.File)
+		stop()
+		if err != nil {
+			return nil, err
+		}
+	}
 	r.mu.Lock()
 	if r.question != q {
 		r.mu.Unlock()
+		closeAnswer(ans)
 		return nil, toolErrorf("not_waiting", "The run was answered already.")
 	}
 	r.question = nil
@@ -775,13 +854,14 @@ func (t *tools) continueFlow(ctx context.Context, req *mcp.CallToolRequest, args
 	select {
 	case r.answer <- ans:
 	case <-r.ctx.Done():
+		closeAnswer(ans)
 	}
 	return r.wait(ctx, req)
 }
 
 func (args *continueArgs) answer(q *flows.Question) (flows.Answer, error) {
 	given := 0
-	for _, is := range []bool{args.Value != nil, args.Option != 0, args.PasskeyID != 0, args.Stop} {
+	for _, is := range []bool{args.Value != nil, args.Option != 0, args.PasskeyID != 0, args.File != "", args.AskUser, args.Stop} {
 		if is {
 			given++
 		}
@@ -791,9 +871,14 @@ func (args *continueArgs) answer(q *flows.Question) (flows.Answer, error) {
 	}
 	switch {
 	case given != 1:
-		return bad("Give exactly one of value, option, passkey_id and stop.")
+		return bad("Give exactly one of value, option, passkey_id, file, ask_user and stop.")
 	case args.Stop:
 		return flows.Answer{Stop: true}, nil
+	case q.File:
+		if args.File == "" && !args.AskUser {
+			return bad("Give file, the path of a file, or ask_user.")
+		}
+		return flows.Answer{}, nil // continueFlow opens it
 	case len(q.Passkeys) > 0:
 		if !slices.ContainsFunc(q.Passkeys, func(p flows.Passkey) bool { return p.ID == args.PasskeyID }) {
 			return bad("Give passkey_id: the id of one of the passkeys in the question.")
@@ -881,7 +966,7 @@ func (r *flowRun) Call(ctx context.Context, c flows.Call, data json.RawMessage, 
 			args.Headers = append(args.Headers, grpcui.Header{Name: h.Name, Value: h.Value})
 		}
 	}
-	call := &preparedCall{client: r.f.client, md: md, flow: r.f.def.name}
+	call := &preparedCall{client: r.f.client, md: md, flow: r.f.def.name, uploads: r.f.def.has("upload")}
 	if err := r.t.prepare.build(s, call, args); err != nil {
 		rep := fail(err)
 		if passkeyFlow != "" {
@@ -930,7 +1015,7 @@ func (r *flowRun) Ask(ctx context.Context, q flows.Question) (flows.Answer, erro
 	defer late.Stop()
 	select {
 	case a := <-r.answer:
-		return a, nil
+		return r.received(ctx, q, a)
 	case <-ctx.Done():
 	case <-late.C:
 		r.mu.Lock()
@@ -938,7 +1023,7 @@ func (r *flowRun) Ask(ctx context.Context, q flows.Question) (flows.Answer, erro
 		r.question = nil
 		r.mu.Unlock()
 		if !waiting {
-			return <-r.answer, nil // it came at the same time
+			return r.received(ctx, q, <-r.answer) // it came at the same time
 		}
 		r.t.runs.remove(r.id)
 	}
@@ -1087,6 +1172,7 @@ type questionView struct {
 	StepID   string        `json:"step_id,omitempty"`
 	Variable string        `json:"variable,omitempty"`
 	Label    string        `json:"label"`
+	File     *fileQuestion `json:"file,omitempty"`
 	Secret   bool          `json:"secret,omitempty"`
 	Options  []optionView  `json:"options,omitempty"`
 	Passkeys []passkeyView `json:"passkeys,omitempty"`
@@ -1133,10 +1219,35 @@ func cut(s string, n int) string {
 	return s
 }
 
+// flowRedactor is the redactor for the replies of a run. In flows that upload
+// files, addresses are credentials.
+type flowRedactor struct {
+	*redactor
+	uploads bool
+}
+
+func (r *flowRun) redactor() flowRedactor {
+	return flowRedactor{r.t.redact, r.f.def.has("upload")}
+}
+
+func (r flowRedactor) String(s string) string {
+	if s = r.redactor.String(s); r.uploads {
+		s = hideAddresses(s)
+	}
+	return s
+}
+
+func (r flowRedactor) JSON(raw json.RawMessage) json.RawMessage {
+	if raw = r.redactor.JSON(raw); r.uploads {
+		raw = hideAddressesJSON(raw)
+	}
+	return raw
+}
+
 // reply describes the state of the run. mu must be held.
 func (r *flowRun) reply() *flowReplyView {
 	values := r.g.showValues
-	red := r.t.redact
+	red := r.redactor()
 	errorText := func(e *flows.Error) string {
 		if values && e.Text != "" {
 			return cut(red.String(e.Text), 4000)
@@ -1232,10 +1343,13 @@ func (r *flowRun) reply() *flowReplyView {
 }
 
 func (r *flowRun) questionView(q *flows.Question) *questionView {
-	red := r.t.redact
+	red := r.redactor()
 	out := &questionView{Step: q.Step, StepID: q.StepID, Variable: q.Var, Secret: q.Secret, Answer: "value", Label: red.String(q.SharedLabel)}
 	if !r.g.showValues && q.SafeLabel != "" {
 		out.Label = red.String(q.SafeLabel)
+	}
+	if q.File {
+		out.Answer, out.File = "file", r.t.fileQuestion()
 	}
 	for _, p := range q.Passkeys {
 		out.Answer = "passkey_id"
@@ -1396,6 +1510,24 @@ func describeStep(f *flowDef, i int) map[string]any {
 		if p := st.PasskeyFlow(f.passkeys); p != nil {
 			out["passkey_flow"], out["kind"] = p.Name, p.Kind
 		}
+	case "file":
+		set("label", st.Label)
+	case "upload":
+		out["method"], out["url"] = st.Method, reqvars.HideQuery(st.URL)
+		if st.Method == "" {
+			out["method"] = "PUT"
+		}
+		out["file_from_step"] = f.rpc.FileStep(st) + 1
+		headers := []string{}
+		for _, h := range st.Headers {
+			if h.On() {
+				headers = append(headers, h.Name)
+			}
+		}
+		if len(headers) > 0 {
+			out["headers"] = headers
+		}
+		set("headers_from", st.HeadersFrom)
 	case "input":
 		set("label", st.Label)
 		saves = append(saves, st.Var)

@@ -229,12 +229,12 @@ func (t *tools) importFlows(ctx context.Context, req *mcp.CallToolRequest, args 
 			before = indent(json.RawMessage(before))
 		}
 		p.items = append(p.items, importView{Type: f.Type, Name: f.Name, StoredName: f.Stored, Status: f.Status,
-			Methods: importedMethods(raws[i]), Definition: indent(raws[i]), Before: before})
+			Methods: append(importedMethods(raws[i]), importedUploads(raws[i])...), Definition: indent(raws[i]), Before: before})
 	}
 	if len(p.items) == 0 {
 		return reply(false), nil // all there already
 	}
-	stop := reportProgress(ctx, req, waitingForUser)
+	stop := reportProgress(ctx, req, says(waitingForUser))
 	_, err = t.approve.ask(ctx, p)
 	stop()
 	if err != nil {
@@ -283,7 +283,7 @@ func (t *tools) comparedFlows(ctx context.Context, plan []storage.ImportedFlow) 
 // flowKeys are the names that the parts of a flow have.
 var flowKeys = strings.Fields("name kind flow generate steps var value saveTo id type service method request data metadata timeout_secs enabled " +
 	"passkeyFlowId passkeyFlow label secret choices from path labelPath valuePath extract header prefix branches when then field code error " +
-	"goto end detailPath onError authenticator origin begin finish map result key enc")
+	"goto end detailPath onError authenticator origin begin finish map result key enc file url headers headersFrom")
 
 // checkFlow returns an error if grpcui can't read a flow, or if different
 // parts of grpcui could read it differently: then the user would be shown
@@ -385,6 +385,18 @@ func importedMethods(raw json.RawMessage) []string {
 	return out
 }
 
+// importedUploads says where a flow in an import uploads files.
+func importedUploads(raw json.RawMessage) (out []string) {
+	var f struct{ Flow flows.Flow }
+	_ = json.Unmarshal(raw, &f)
+	for _, st := range f.Flow.Steps {
+		if st.Type == "upload" {
+			out = append(out, "Uploads a file to "+st.URL)
+		}
+	}
+	return out
+}
+
 type exportArgs struct {
 	Flows []string `json:"flows"`
 }
@@ -416,6 +428,7 @@ func (t *tools) exportFlow(f *flowDef, item map[string]any) (_ json.RawMessage, 
 	for _, st := range steps {
 		if st, _ := st.(map[string]any); st != nil {
 			t.hideHeaders(st)
+			t.hideHeaderList(st["headers"])
 		}
 	}
 	for _, k := range []string{"begin", "finish"} {
@@ -506,7 +519,11 @@ func (t *tools) exportFlows(ctx context.Context, _ *mcp.CallToolRequest, args ex
 // hideHeaders replaces the values of a call's headers that hold a credential.
 func (t *tools) hideHeaders(call map[string]any) {
 	req, _ := call["request"].(map[string]any)
-	list, _ := req["metadata"].([]any)
+	t.hideHeaderList(req["metadata"])
+}
+
+func (t *tools) hideHeaderList(v any) {
+	list, _ := v.([]any)
 	for _, h := range list {
 		h, _ := h.(map[string]any)
 		name, _ := h["name"].(string)
@@ -597,6 +614,9 @@ func hideFlowLiterals(flow map[string]any) {
 	}
 	for _, st := range list(flow["steps"]) {
 		body(st)
+		if u, ok := st["url"].(string); ok {
+			st["url"] = reqvars.HideQuery(u)
+		}
 		for _, ex := range list(st["extract"]) {
 			prefix := str(ex, "prefix")
 			_, rest := authScheme(str(ex, "header"), prefix)
@@ -763,7 +783,7 @@ func (t *tools) saveRequest(ctx context.Context, req *mcp.CallToolRequest, args 
 	}
 	p := &preparedImport{client: sessionClient(req.Session), items: []importView{{Type: "saved", Name: name,
 		StoredName: stored, Status: status, Methods: []string{service + "/" + method}, Definition: indent(raw)}}}
-	stop := reportProgress(ctx, req, waitingForUser)
+	stop := reportProgress(ctx, req, says(waitingForUser))
 	_, err = t.approve.ask(ctx, p)
 	stop()
 	if err != nil {

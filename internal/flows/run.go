@@ -79,6 +79,13 @@ type Step struct {
 	Secret  bool     `json:"secret"`
 	Choices *Choices `json:"choices"`
 
+	// Of an upload step, of which Call.Method is the HTTP method. File is the
+	// id of the step that chooses the file.
+	File        string   `json:"file"`
+	URL         string   `json:"url"`
+	Headers     []Header `json:"headers"`
+	HeadersFrom string   `json:"headersFrom"`
+
 	Extract  []Extract `json:"extract"`
 	Branches []Branch  `json:"branches"`
 	OnError  string    `json:"onError"`
@@ -157,6 +164,13 @@ func (st *Step) Title(all []*PasskeyFlow) string {
 			return "Ask · " + st.Label
 		}
 		return "Ask · {{" + st.Var + "}}"
+	case st.Type == "file":
+		if st.Label != "" {
+			return "Choose a file · " + st.Label
+		}
+		return "Choose a file"
+	case st.Type == "upload":
+		return "Upload the file"
 	}
 	return st.FullName()
 }
@@ -209,7 +223,7 @@ type Passkey struct {
 }
 
 // Question is what a run needs to know to go on. It has either Options,
-// Passkeys or neither, if any text will do.
+// Passkeys or File, or none of them, if any text will do.
 type Question struct {
 	Step   int // counted from 1
 	StepID string
@@ -228,6 +242,8 @@ type Question struct {
 	// SecretOptions says that the list came from a secret variable.
 	SecretOptions bool
 	Passkeys      []Passkey
+	// File says that it asks for a file, and Sums that File.Sums is needed.
+	File, Sums bool
 }
 
 // Option is an item to choose.
@@ -243,6 +259,7 @@ type Answer struct {
 	Text      string
 	Option    int // index in Options
 	PasskeyID int64
+	File      *File
 }
 
 // Variable is a variable that a run set.
@@ -265,6 +282,8 @@ type Host interface {
 	// Call calls an RPC with data as its message. run are the run's variables,
 	// which win over the others.
 	Call(ctx context.Context, c Call, data json.RawMessage, run reqvars.Vars, passkeyFlow string) Reply
+	// Upload sends a file that Ask returned.
+	Upload(ctx context.Context, f *File, up Upload) Reply
 	// Ask returns when there is an answer.
 	Ask(ctx context.Context, q Question) (Answer, error)
 	// SetVariable is told of every variable of the run.
@@ -343,7 +362,11 @@ type runner struct {
 	passkeys []*PasskeyFlow
 	opts     Options
 	vars     map[string]Variable
+	files    map[string]*File // by the id of the step that chose it
 	step     *StepRun
+	// addresses are variables that files are uploaded to, and queries those of
+	// them that are part of a query.
+	addresses, queries map[string]bool
 }
 
 // result is what came of a step.
@@ -363,7 +386,8 @@ type result struct {
 
 // Run runs an RPC flow until it ends or ctx does.
 func Run(ctx context.Context, f *Flow, passkeyFlows []*PasskeyFlow, host Host, opts Options) End {
-	r := &runner{host: host, passkeys: passkeyFlows, opts: opts, vars: map[string]Variable{}}
+	r := &runner{host: host, passkeys: passkeyFlows, opts: opts, vars: map[string]Variable{}, files: map[string]*File{}}
+	r.addresses, r.queries = addressVariables(f)
 	return r.run(ctx, f)
 }
 
@@ -455,7 +479,7 @@ func (r *runner) call(ctx context.Context, c Call, data json.RawMessage, passkey
 }
 
 func (r *runner) save(ctx context.Context, v Variable) error {
-	v.Secret = v.Secret || reqvars.Sensitive(v.Name)
+	v.Secret = v.Secret || reqvars.Sensitive(v.Name) || r.queries[v.Name] || r.addresses[v.Name] && signed(v.Value)
 	if v.SaveTo == "" {
 		v.SaveTo = "flow"
 	}
@@ -559,6 +583,10 @@ func (r *runner) runStep(ctx context.Context, f *Flow, at int) (next int, end *E
 	switch st.Type {
 	case "input":
 		res = r.ask(ctx, st)
+	case "file":
+		res = r.chooseFile(ctx, st)
+	case "upload":
+		res = r.upload(ctx, f, st)
 	case "passkey":
 		if pf := st.PasskeyFlow(r.passkeys); pf != nil {
 			res = r.runPasskey(ctx, pf)
@@ -616,8 +644,10 @@ func (r *runner) runStep(ctx context.Context, f *Flow, at int) (next int, end *E
 			if saveTo == "" {
 				saveTo = "flow" // the header too
 			}
-			v := Variable{Name: ex.Var, Value: text(val), SaveTo: saveTo, FromResponse: true, Own: res.own, Mixed: res.mixed,
+			v := Variable{Name: ex.Var, Value: text(val), SaveTo: saveTo, Own: res.own, Mixed: res.mixed,
 				Secret: st.Secret || res.secret || sensitivePath(ex) || reqvars.Sensitive(ex.Header)}
+			v.Own = v.Own && (st.Type != "file" || ownPath(ex.Path))
+			v.FromResponse = st.Type != "file" || !v.Own
 			err := r.save(ctx, v)
 			if err == nil && ex.Header != "" {
 				err = r.host.SetHeader(ctx, strings.TrimSpace(ex.Header), ex.Prefix+"{{"+ex.Var+"}}", v)
@@ -752,24 +782,30 @@ func matchBranch(st *Step, res result) *Branch {
 	return nil
 }
 
+// label fills in the label of a question, or uses other if it has none.
+func (r *runner) label(q *Question, label, other string, vars reqvars.Vars) {
+	q.Label, q.SafeLabel, q.SharedLabel = other, other, other
+	if label == "" {
+		return
+	}
+	shared := reqvars.Vars{}
+	for n, v := range vars {
+		v.Secret = v.Secret || v.Own
+		shared[n] = v
+	}
+	q.Label = vars.Text(label).Shown
+	q.SafeLabel = r.safeVars(vars).Text(label).Shown
+	q.SharedLabel = shared.Text(label).Shown
+}
+
 func (r *runner) ask(ctx context.Context, st *Step) result {
 	fail := func(e Error) result { return result{err: &e} }
 	vars, err := r.allVars(ctx)
 	if err != nil {
 		return fail(hostError(err))
 	}
-	q := Question{Step: r.step.Number, StepID: st.ID, Var: st.Var, Secret: st.Secret, Label: "Value for {{" + st.Var + "}}"}
-	q.SafeLabel, q.SharedLabel = q.Label, q.Label
-	if st.Label != "" {
-		q.Label = vars.Text(st.Label).Shown
-		q.SafeLabel = r.safeVars(vars).Text(st.Label).Shown
-		shared := reqvars.Vars{}
-		for n, v := range vars {
-			v.Secret = v.Secret || v.Own
-			shared[n] = v
-		}
-		q.SharedLabel = shared.Text(st.Label).Shown
-	}
+	q := Question{Step: r.step.Number, StepID: st.ID, Var: st.Var, Secret: st.Secret}
+	r.label(&q, st.Label, "Value for {{"+st.Var+"}}", vars)
 	var items []json.RawMessage
 	if c := st.Choices; c != nil {
 		var e *Error
@@ -834,10 +870,7 @@ func isVariable(from string) bool {
 }
 
 func choices(c *Choices, vars reqvars.Vars) (items []json.RawMessage, used []string, secret bool, _ *Error) {
-	from := c.From
-	if !strings.Contains(from, "{{") {
-		from = "{{" + strings.TrimSpace(from) + "}}"
-	}
+	from := asVariable(c.From)
 	bad := func(e Error) ([]json.RawMessage, []string, bool, *Error) { return nil, nil, false, &e }
 	res, err := vars.JSON(quote(from))
 	if len(res.Missing) > 0 {

@@ -98,7 +98,7 @@ See [Using grpcui as a library](docs/command-line.md#using-grpcui-as-a-library).
   environments such as `dev` and `staging`, secret values, and built-in values such as
   `{{$uuid}}` and `{{$email}}`.
 - **RPC flows**: multi-step flows that call RPCs, ask you for values (such as a code
-  from a text message), save results into variables or headers, and branch on the result or
+  from a text message), upload a file to a presigned URL, save results into variables or headers, and branch on the result or
   status code.
 - **Passkey flows**: test a server's WebAuthn registration and sign-in RPCs with a built-in
   virtual authenticator, or the device's own passkeys.

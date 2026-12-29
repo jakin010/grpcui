@@ -37,14 +37,19 @@ service S {
 }`
 
 type scenario struct {
-	Name         string                      `json:"name"`
-	Vars         []reqvars.NamedVar          `json:"vars"`
-	Scopes       map[string][]Header         `json:"scopes"`
-	Flow         Flow                        `json:"flow"`
-	Replies      map[string][]*scriptedReply `json:"replies"`
-	Answers      []json.RawMessage           `json:"answers"`
-	Credential   json.RawMessage             `json:"credential"`
-	Passkeys     []scriptedPasskey           `json:"passkeys"`
+	Name       string                      `json:"name"`
+	Vars       []reqvars.NamedVar          `json:"vars"`
+	Scopes     map[string][]Header         `json:"scopes"`
+	Flow       Flow                        `json:"flow"`
+	Replies    map[string][]*scriptedReply `json:"replies"`
+	Answers    []json.RawMessage           `json:"answers"`
+	Credential json.RawMessage             `json:"credential"`
+	Passkeys   []scriptedPasskey           `json:"passkeys"`
+	Uploads    []struct {
+		Code, Error string
+		Message     json.RawMessage
+		Headers     []Header
+	} `json:"uploads"`
 	PasskeyFlows []struct {
 		ID   int64      `json:"id"`
 		Name string     `json:"name"`
@@ -76,6 +81,7 @@ type scripted struct {
 	s       *scenario
 	methods map[string]*desc.MethodDescriptor
 	trace   []any
+	uploads bool
 }
 
 func (h *scripted) log(v map[string]any) { h.trace = append(h.trace, v) }
@@ -127,6 +133,25 @@ func (h *scripted) Call(ctx context.Context, c Call, data json.RawMessage, run r
 	return r
 }
 
+func (h *scripted) Upload(_ context.Context, f *File, up Upload) Reply {
+	headers := [][]string{}
+	for _, x := range up.Headers {
+		headers = append(headers, []string{x.Name, x.Value})
+	}
+	method := up.Method
+	if method == "" {
+		method = "PUT"
+	}
+	h.log(map[string]any{"upload": method + " " + up.URL, "file": f.Name, "from": up.HeadersFrom, "headers": headers})
+	r := h.s.Uploads[0]
+	h.s.Uploads = h.s.Uploads[1:]
+	rep := Reply{Code: r.Code, Message: r.Message, Headers: r.Headers}
+	if r.Error != "" {
+		rep.Err = &Error{Text: r.Error}
+	}
+	return rep
+}
+
 func (h *scripted) next(v any) bool {
 	if len(h.s.Answers) == 0 {
 		return false
@@ -149,6 +174,17 @@ func (h *scripted) Ask(_ context.Context, q Question) (Answer, error) {
 		a.Stop = !h.next(&a.PasskeyID)
 		return a, nil
 	}
+	if q.File {
+		h.log(map[string]any{"ask": q.Label, "options": nil, "file": true})
+		f := &File{Own: true}
+		if a.Stop = !h.next(&f); a.Stop || f == nil {
+			return Answer{Stop: true}, nil
+		}
+		if q.Sums {
+			f.Sums = map[string]string{"sha256": "s", "sha256_base64": "sb", "md5": "m", "md5_base64": "mb"}
+		}
+		return Answer{File: f}, nil
+	}
 	var labels []string
 	for _, o := range q.Options {
 		labels = append(labels, o.Label)
@@ -164,7 +200,11 @@ func (h *scripted) Ask(_ context.Context, q Question) (Answer, error) {
 
 func (h *scripted) SetVariable(_ context.Context, v Variable) error {
 	if v.SaveTo != "flow" {
-		h.log(map[string]any{"set": v.Name, "value": v.Value, "to": v.SaveTo})
+		e := map[string]any{"set": v.Name, "value": v.Value, "to": v.SaveTo}
+		if h.uploads {
+			e["secret"] = v.Secret
+		}
+		h.log(e)
 	}
 	return nil
 }
@@ -290,6 +330,7 @@ func TestBrowser(t *testing.T) {
 	var browser struct {
 		Traces     [][]any `json:"traces"`
 		Violations []any   `json:"violations"`
+		Addresses  []string
 	}
 	if err := json.Unmarshal(out, &browser); err != nil {
 		t.Fatal(err)
@@ -300,7 +341,7 @@ func TestBrowser(t *testing.T) {
 
 	for i, s := range scenarios {
 		t.Run(s.Name, func(t *testing.T) {
-			host := &scripted{t: t, s: s, methods: methods}
+			host := &scripted{t: t, s: s, methods: methods, uploads: len(s.Uploads) > 0}
 			var pks []*PasskeyFlow
 			for _, f := range s.PasskeyFlows {
 				pks = append(pks, &PasskeyFlow{ID: f.ID, Name: f.Name, Kind: f.Kind, PasskeyDef: f.Flow})
@@ -310,6 +351,9 @@ func TestBrowser(t *testing.T) {
 			if end.Err != nil {
 				// there it is always the user who stops a run
 				text = strings.Replace(end.Err.Text, "Stopped at", "Stopped by you at", 1)
+			}
+			if host.uploads { // here the host does it
+				text = reqvars.HideQueries(text, true)
 			}
 			host.log(map[string]any{"end": end.Kind, "text": text, "detail": end.Detail})
 			got, _ := generic(t, host.trace).([]any)
@@ -335,6 +379,16 @@ func TestBrowser(t *testing.T) {
 				}
 			}
 		})
+	}
+	var addresses, hidden []string
+	if err := json.Unmarshal(in["addresses"], &addresses); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range addresses {
+		hidden = append(hidden, reqvars.HideQueries(a, false), reqvars.HideQueries(a, true), reqvars.HideQuery(a))
+	}
+	if !reflect.DeepEqual(hidden, browser.Addresses) {
+		t.Errorf("addresses:\n   here: %q\nbrowser: %q", hidden, browser.Addresses)
 	}
 	for i, c := range checks {
 		type v struct {

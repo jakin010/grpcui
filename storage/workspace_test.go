@@ -182,6 +182,8 @@ func TestRPCFlows(t *testing.T) {
 		t.Errorf("flow with generated values = %s", g.Flow)
 	}
 	mustDo(t, h, "DELETE", fmt.Sprintf("/rpcflows/%d", g.ID), "", 204, nil)
+	mustDo(t, h, "POST", "/rpcflows", `{"name":"up","flow":{"steps":[{"id":"f","type":"file"},{"type":"upload","url":"{{u}}","file":"f","method":"POST","headersFrom":"hs","headers":[{"name":"a","value":"b"}]}]}}`, 200, &g)
+	mustDo(t, h, "DELETE", fmt.Sprintf("/rpcflows/%d", g.ID), "", 204, nil)
 
 	for _, bad := range []string{
 		flowJSON("", "[]"),
@@ -200,6 +202,12 @@ func TestRPCFlows(t *testing.T) {
 		`{"name":"x","flow":{"steps":[],"generate":[{"var":"a","value":"1","saveTo":"disk"}]}}`,
 		`{"name":"x","flow":{"steps":[],"generate":{}}}`,
 		`{"name":"x","flow":{"steps":[{"type":"input"}]}}`,
+		`{"name":"x","flow":{"steps":[{"type":"file"}]}}`,
+		`{"name":"x","flow":{"steps":[{"id":"f","type":"file"},{"type":"upload","file":"f"}]}}`,
+		`{"name":"x","flow":{"steps":[{"id":"f","type":"file"},{"type":"upload","url":"http://x"}]}}`,
+		`{"name":"x","flow":{"steps":[{"id":"f","type":"file"},{"type":"upload","url":"http://x","file":"g"}]}}`,
+		`{"name":"x","flow":{"steps":[{"id":"f","type":"input","var":"a"},{"type":"upload","url":"http://x","file":"f"}]}}`,
+		`{"name":"x","flow":{"steps":[{"id":"f","type":"file"},{"type":"upload","url":"http://x","file":"f","method":"GET"}]}}`,
 		`{"name":"x","flow":{"steps":[{"type":"input","var":"a b"}]}}`,
 		`{"name":"x","flow":{"steps":[{"type":"input","var":"a","choices":{}}]}}`,
 		`{"name":"x","flow":{"steps":[{"id":"a","type":"input","var":"c"},{"id":"a","type":"input","var":"d"}]}}`,

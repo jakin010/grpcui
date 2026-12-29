@@ -143,7 +143,11 @@ Two differences from the stored flow:
 - A passkey step refers to its passkey flow **by name**, `"passkeyFlow": "Library: use key"`,
   instead of by id (`passkeyFlowId`), since ids differ between databases. The passkey flow
   itself is in `passkeyFlows` of the same file.
-- Steps have no `request.metadata` unless the switch is on.
+- Steps have no `request.metadata` unless the switch is on. Without it, the headers of upload steps
+  that may hold a credential have no value.
+
+Flows with `file` or `upload` steps can't be imported into versions before 1.4.0: their `type`
+is refused, with all RPC flows of the file.
 
 ### EnvironmentExport
 

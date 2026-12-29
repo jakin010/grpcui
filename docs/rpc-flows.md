@@ -1,7 +1,7 @@
 # RPC flows
 
 A *flow* runs steps one after another. A step calls an RPC, runs a
-[passkey flow](passkeys.md), or asks you for a value. Steps can save values from responses,
+[passkey flow](passkeys.md), asks you for a value or a file, or uploads a file. Steps can save values from responses,
 headers and trailers into [variables](variables.md) for later steps and later requests, and
 can branch on what came back.
 
@@ -23,9 +23,9 @@ selected.
 
 - **Name**.
 - **Generated for each run**: values made up when the flow starts (see below).
-- The **steps**. Each step card has a number, a type badge (`rpc`, `passkey`, `ask`), an
+- The **steps**. Each step card has a number, a type badge (`rpc`, `passkey`, `ask`, `file`, `upload`), an
   optional name, buttons to move it up or down, and remove.
-- **Add a step**: *RPC call*, *Passkey flow* or *Ask the user*.
+- **Add a step**: *RPC call*, *Passkey flow*, *Ask the user*, *Choose a file* or *Upload*.
 - **Offer this flow when a request fails with UNAUTHENTICATED**.
 
 ### RPC steps
@@ -82,6 +82,53 @@ These pause the flow for a value only you have, such as a code from a text messa
 - **Stop the flow** ends the run as stopped. Closing the run dialog does the same.
 
 The value is saved before branches are checked.
+
+### Choose a file and upload steps
+
+These are for servers that don't take a file in a message, but return an address to send it
+to, such as a presigned URL of S3-compatible storage. Such a flow has four steps: choose the
+file, call the RPC that starts the upload, send the file, call the RPC that finishes it. See
+the [example](#5-uploading-a-photo).
+
+**Choose a file** pauses the flow until you choose one. *Then save* reads what later steps need
+to know about it. A new step saves the first three:
+
+| File detail | |
+|---|---|
+| `name` | The file name, without folders |
+| `size` | In bytes |
+| `type` | The MIME type, by the extension of the name |
+| `sha256`, `md5` | Checksums, in hex |
+| `sha256_base64`, `md5_base64` | Checksums, in base64, as `x-amz-checksum-sha256` and `Content-MD5` want them |
+
+**Upload** sends the file:
+
+- **File**: the step that chooses it.
+- **Send to**: `PUT` or `POST`, and the address, such as `{{uploadUrl}}`. The file is the whole
+  body. Forms (`multipart/form-data`) and uploads in parts aren't supported.
+- **Headers from**: a variable that holds the headers the server says must be sent: a map such
+  as `{"content-type": "video/mp4"}`, or a list of objects with `name` (or `key`) and `value`.
+- **Headers for the upload**: your own. One of them replaces those of the same name from the
+  server.
+- **Keep going if this step fails**.
+
+*Then save* can read a header such as `ETag`, the `status`, and the `body` (`body.key` if it is
+JSON; at most 100 kB). In *Then go*, *if it fails with status* takes the HTTP status, such as
+`403` or `412`. Every status that isn't 2xx is a failure, also a redirect: those aren't
+followed. If a variable in the address or a header isn't defined, nothing is sent.
+
+grpcui sends the file, not the browser, because storage servers rarely let pages of other
+sites use them. The file isn't kept or changed on the way, and its exact size is sent as
+`Content-Length`. Nothing is added but `User-Agent`, never your metadata such as
+`authorization`.
+
+- **You are asked first** when a file would go to a server for the first time, and can tick
+  *Don't ask again for this server*, which this browser then remembers.
+- [`-upload-host`](command-line.md#uploads) limits where files can go. Uploads are off when
+  others may be able to open grpcui, unless you use it.
+- **The address is a credential**: whoever has it can use it. In a run of a flow that uploads,
+  what is after the `?` in web addresses is shown as `…`, and it is left out of history. A
+  variable that holds such an address is marked secret when it is saved.
 
 ### Then save (extracts)
 
@@ -179,7 +226,7 @@ and login steps, and every run signs up a new user.
   shortened to its first 6 and last 4 characters, whether or not it is secret);
 - **Edit flow**, **Close** and, when the run has finished, **Run again**.
 
-Every RPC a flow makes is added to history. For a streaming method only the first response
+Every RPC a flow makes is added to history; uploads aren't. For a streaming method only the first response
 message is used.
 
 The run ends as:
@@ -189,7 +236,7 @@ The run ends as:
 | Done | "Finished", or "Finished, with N failed steps" |
 | Outcome | "Outcome: <label>" with the detail, as information |
 | Failed | "The flow stopped" with the reason, as an error |
-| Stopped | You chose *Stop the flow* in an Ask step ("Stopped by you at step N."), or closed the dialog ("The run was closed.") |
+| Stopped | You chose *Stop the flow* in an Ask or file step ("Stopped by you at step N."), or closed the dialog ("The run was closed.") |
 
 While a flow runs, its values override Globals and the selected environment. They are
 dropped when the run ends, except those saved to an environment or Globals.
@@ -282,11 +329,11 @@ of `passkeyFlowId`. See [Import and export](import-export.md).
 | Field | Type | Notes |
 |---|---|---|
 | `id` | string | Unique in the flow. Branches refer to it. The editor makes one for every step. |
-| `type` | `"rpc"` \| `"passkey"` \| `"input"` | Required. |
+| `type` | `"rpc"` \| `"passkey"` \| `"input"` \| `"file"` \| `"upload"` | Required. Versions before 1.4.0 refuse flows with the last two. |
 | `name` | string | Optional label. |
 | `extract` | array | Then save rows. The editor always writes it, possibly empty. |
 | `branches` | array | Then go rows. |
-| `onError` | `"continue"` | Keep going if this step fails. The editor offers it on RPC steps. |
+| `onError` | `"continue"` | Keep going if this step fails. The editor offers it on RPC and upload steps. |
 
 ### By step type
 
@@ -295,6 +342,8 @@ of `passkeyFlowId`. See [Import and export](import-export.md).
 | `rpc` | `service`, `method` (both required); `request: {data, metadata?: [{name, value, enabled}], timeout_secs?}`. The editor writes `data`, `metadata` only when there are rows, and keeps a `timeout_secs` it can't edit. Exports leave `metadata` out unless metadata is included. |
 | `passkey` | `passkeyFlowId` (number, stored) or `passkeyFlow` (name, in exported files). One of them is required. |
 | `input` | `var` (required; no spaces or braces), `saveTo` (default `"flow"`), `label`, `secret: true`, `choices: {from (required), path, labelPath, valuePath}`. |
+| `file` | `label`. The step needs an `id`. |
+| `upload` | `file` (the `id` of a `file` step) and `url` (both required), `method` (`"PUT"`, the default, or `"POST"`), `headers: [{name, value, enabled}]`, `headersFrom` (a variable). |
 
 ### `extract[]`
 
@@ -311,7 +360,7 @@ of `passkeyFlowId`. See [Import and export](import-export.md).
 
 | Field | Shape | Notes |
 |---|---|---|
-| `when` | `{"field": "a.b"}` \| `{"code": "NOT_FOUND"}` \| `{"error": true}` | Exactly one. `code` is a gRPC status name (not checked by the store). |
+| `when` | `{"field": "a.b"}` \| `{"code": "NOT_FOUND"}` \| `{"error": true}` | Exactly one. `code` is a gRPC status name, or for `upload` steps an HTTP status (not checked by the store). |
 | `then` | `{"goto": "<step id>"}` \| `{"end": "success" \| "outcome" \| "fail"}` | Not both. `goto` must name a step of this flow. |
 | `then.label` | string | For `end: "outcome"`: the outcome text (default "Ended at step N"). |
 | `then.detailPath` | string | For `end: "outcome"`: a path in the step's response shown with it. |
@@ -325,7 +374,7 @@ array from 0). Environments and passkey flows from the same export file have alr
 imported by then, in separate requests, and stay imported. Without a database these checks are
 not run, but the editor makes similar ones when you save.
 
-Not checked by the store: paths, header names, prefixes, labels, `onError`, `request`,
+Not checked by the store: addresses, paths, header names, prefixes, labels, `onError`, `request`,
 `secret`, the `choices` paths, `offerOnUnauthenticated`, and whether a passkey flow with that
 id or name exists.
 
@@ -336,7 +385,7 @@ open yourself. You order a card, add a passkey to it, and tap in at the desk wit
 passkey to get a pass that works for 90 seconds. With a pass you can borrow a book.
 
 ```shell
-go run ./testing/cmd/testsvr -port 9019
+go run ./testing/cmd/testsvr -port 9019 -upload-port 9020
 grpcui -plaintext 127.0.0.1:9019
 ```
 
@@ -585,3 +634,47 @@ Run "Library: tap in" first. Then flow **"Library: borrow a book"**:
 - To run it again after borrowing the book, call `ReturnBook` with
   `{"loan_id": "{{loanId}}"}` first. Change `tide` to `moss` or `owl` to try the other
   outcomes of step 1.
+
+### 5. Uploading a photo
+
+`StartPhoto` returns a signed address for a photo on the library's noticeboard, and the headers
+to send. It needs no pass, but the test server needs `-upload-port`. The file must be an image,
+a text file or an MP4 video.
+
+| # | Step | Request | Then save | Then go |
+|---|---|---|---|---|
+| 1 `file` | Choose a file | | `fileName` ← `name`; `fileSize` ← `size`; `fileType` ← `type` | |
+| 2 `start` | RPC `StartPhoto` | `{"file_name": "{{fileName}}", "content_type": "{{fileType}}", "size_bytes": "{{fileSize}}"}` | `photoId` ← `upload.photo_id`; `uploadUrl` ← `upload.upload_url`; `uploadHeaders` ← `upload.headers` | has `invalid` → failed |
+| 3 `put` | Upload to `{{uploadUrl}}`, headers from `uploadHeaders` | | `etag` ← header `ETag` | `403` → step `start` |
+| 4 `finish` | RPC `FinishPhoto` | `{"photo_id": "{{photoId}}", "etag": "{{etag}}"}` | | |
+
+```json
+{
+  "name": "Upload a photo",
+  "flow": {
+    "steps": [
+      {"id": "file", "type": "file", "label": "A photo for the noticeboard", "extract": [
+        {"var": "fileName", "path": "name"},
+        {"var": "fileSize", "path": "size"},
+        {"var": "fileType", "path": "type"}
+      ]},
+      {"id": "start", "type": "rpc", "service": "librarydemo.Library", "method": "StartPhoto",
+        "request": {"data": {"file_name": "{{fileName}}", "content_type": "{{fileType}}", "size_bytes": "{{fileSize}}"}},
+        "extract": [
+          {"var": "photoId", "path": "upload.photo_id"},
+          {"var": "uploadUrl", "path": "upload.upload_url"},
+          {"var": "uploadHeaders", "path": "upload.headers"}
+        ],
+        "branches": [{"when": {"field": "invalid"}, "then": {"end": "fail"}}]},
+      {"id": "put", "type": "upload", "file": "file", "url": "{{uploadUrl}}", "headersFrom": "{{uploadHeaders}}",
+        "extract": [{"var": "etag", "from": "header", "path": "ETag"}],
+        "branches": [{"when": {"code": "403"}, "then": {"goto": "start"}}]},
+      {"id": "finish", "type": "rpc", "service": "librarydemo.Library", "method": "FinishPhoto",
+        "request": {"data": {"photo_id": "{{photoId}}", "etag": "{{etag}}"}}, "extract": []}
+    ]
+  }
+}
+```
+
+An address works once and for 5 minutes. The second upload to it fails with `412`; another size
+or type than you announced fails with `403`.

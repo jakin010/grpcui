@@ -96,6 +96,7 @@ Pass `-require-server` to exit instead when the server can't be reached at start
 | `-port n` | 0 | Port of the web UI. 0 picks a free port each run. Use a fixed port if you rely on browser storage, which is per port. |
 | `-bind addr` | 127.0.0.1 | Address the web UI listens on. A non-loopback address (such as `0.0.0.0`) makes it reachable from other machines and turns off the default database. |
 | `-allow-host name` (repeatable) | | Another host name to answer to, such as that of a reverse proxy (`-allow-host grpcui.local`). See [Host names](#host-names). A name only: no port, spaces or slashes. |
+| `-upload-host host` (repeatable) | `*`, or `none` | Where flows may upload files to. See [Uploads](#uploads). |
 | `-public-url url` | | The address at which you open the web UI, if that isn't the one it listens on: because of a reverse proxy, a port forward or a container's published port. It is used in messages, and its host name is allowed as if given with `-allow-host`. For example `http://localhost:9000/`. |
 | `-base-path path` | / | Serve the UI under this path, such as `/debug/grpcui`. Must start with `/`. |
 | `-open-browser` | true when stdin is a terminal | Open the UI in a browser at start. Pass `-open-browser=false` to stop it. |
@@ -127,6 +128,28 @@ Anything else gets 403 *grpcui doesn't answer to the host name …*. If you open
 `http://myserver:8080`, or reach it as `http://grpcui:8080` from another container, start it
 with `-allow-host myserver` or `-allow-host grpcui`.
 
+### Uploads
+
+Flows can [upload files](rpc-flows.md#choose-a-file-and-upload-steps) to an address that your
+server returns. grpcui sends them, so they come from the machine it runs on. `-upload-host`
+says to which hosts:
+
+- `-upload-host storage.example.com`: any port of this host. Add `:9000` for one port only;
+- `-upload-host '*.example.com'`: every host below `example.com`, not `example.com` itself;
+- `-upload-host '*'`: every host. The default when the web UI is only for your computer: `-bind` is
+  a loopback address, and `-public-url` and `-allow-host` give no other name;
+- `-upload-host none`: no uploads. The default otherwise, since everybody who can open the page
+  could make grpcui send requests in your network.
+
+Repeat it for more hosts. Hosts that only `*` allows are asked about before the first upload;
+those you name aren't. Link-local addresses such as `169.254.169.254` never work. If you
+set `HTTPS_PROXY` or `HTTP_PROXY`, uploads use that proxy, and it decides about names that only it can
+look up.
+
+In a container, `localhost` is the container itself. A signed address usually doesn't work with
+another host name, so the server has to give out one that the container can reach. `-max-time`
+and `-connect-timeout` don't apply to uploads: one is stopped when nothing moves for 2 minutes.
+
 ### Stopping
 
 On Ctrl+C or SIGTERM (which `docker stop` sends), grpcui stops listening, ends the
@@ -142,6 +165,7 @@ ends it at once.
 | `-mcp-token-file file` | | A file with a token of at least 32 characters that MCP clients must send as `Authorization: Bearer`. Only protects `/mcp`, not the web UI. Required with `-mcp` when `-bind` isn't a loopback address. |
 | `-mcp-approval-timeout n` | 120 | Seconds a call waits for you to allow it, from 5 to 3600. |
 | `-mcp-allow-all` | false | Send every call from the assistant right away, without asking you, and let it see the values in the answers. Also for methods that change or delete data, so only for development and test servers. See [Allowing all calls](mcp.md#allowing-all-calls). |
+| `-mcp-files folder` | | A folder with files the assistant may use in flows that upload one, without asking you about each. See [Files and uploads](mcp.md#files-and-uploads). |
 
 See [AI assistants (MCP)](mcp.md), also for what this doesn't protect against.
 

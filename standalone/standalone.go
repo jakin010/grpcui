@@ -105,6 +105,9 @@ func Handler(ch grpcdynamic.Channel, target string, methods []*desc.MethodDescri
 	if uiOpts.reloadSchema != nil {
 		formOpts.ReloadURI = "reload"
 	}
+	if len(uiOpts.uploadHosts) > 0 {
+		formOpts.UploadURI = "upload"
+	}
 	polling := uiOpts.polling
 	if uiOpts.reloadSchema == nil {
 		// nothing to do when the server comes up without a way to reload
@@ -239,6 +242,17 @@ func Handler(ch grpcdynamic.Channel, target string, methods []*desc.MethodDescri
 		})
 	}
 
+	if len(uiOpts.uploadHosts) > 0 {
+		uploads := uploadHandler(uiOpts.uploadHosts)
+		serveUpload := func(w http.ResponseWriter, r *http.Request) {
+			if checkCSRF(w, r) {
+				uploads.ServeHTTP(w, r)
+			}
+		}
+		mux.HandleFunc("/upload", serveUpload)
+		mux.HandleFunc("/upload/", serveUpload)
+	}
+
 	var mcpHandler http.Handler
 	if uiOpts.mcp != nil {
 		serverID := uiOpts.serverID
@@ -265,6 +279,7 @@ func Handler(ch grpcdynamic.Channel, target string, methods []*desc.MethodDescri
 			Reload:          reloadForMCP,
 			DefaultMetadata: uiOpts.defaultMetadata,
 			InvokeOptions:   invokeOpts,
+			UploadHosts:     uiOpts.uploadHosts,
 		})
 		assistantHandler = http.StripPrefix("/assistant", assistantHandler)
 		mux.HandleFunc("/assistant/", func(w http.ResponseWriter, r *http.Request) {

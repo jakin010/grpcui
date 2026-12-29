@@ -34,6 +34,10 @@ type Options struct {
 	// the assistant see the values in the answers. The user can still pause
 	// the assistant. Secrets stay hidden.
 	AllowAll bool
+	// FilesDir is a folder whose files the assistant may use in flows that
+	// upload one, without asking the user about each. The user is asked about
+	// all others. With AllowAll nobody is asked, so then it can only use those.
+	FilesDir string
 	// MaxCallTime limits how long calls may take, if it isn't zero.
 	MaxCallTime time.Duration
 	// SecretHeaders are more "name: value" headers that hold credentials,

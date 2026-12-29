@@ -95,6 +95,9 @@ type WebFormOptions struct {
 	// The base URI of the endpoints for what an AI assistant does (see
 	// standalone.WithMCP). If empty, the form has nothing about assistants.
 	AssistantURI string
+	// The base URI of the endpoints that upload files for flows (see
+	// standalone.WithUploads). If empty, flows can't upload.
+	UploadURI string
 }
 
 // WebFormContentsWithOptions is the same as WebFormContents except that it
@@ -112,6 +115,7 @@ func WebFormContentsWithOptions(invokeURI, metadataURI string, target string, de
 		StorageURI:      opts.StorageURI,
 		ServerID:        opts.ServerID,
 		AssistantURI:    opts.AssistantURI,
+		UploadURI:       opts.UploadURI,
 		ReloadURI:       opts.ReloadURI,
 		StatusURI:       opts.StatusURI,
 		SchemaURI:       opts.SchemaURI,
@@ -251,6 +255,7 @@ type webFormConfig struct {
 	StorageURI      string            `json:"storageURI"`
 	ServerID        string            `json:"serverID,omitempty"`
 	AssistantURI    string            `json:"assistantURI,omitempty"`
+	UploadURI       string            `json:"uploadURI,omitempty"`
 }
 
 // webFormSchema describes the methods the web form offers.

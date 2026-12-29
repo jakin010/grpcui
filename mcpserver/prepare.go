@@ -83,6 +83,9 @@ type preparedCall struct {
 	save []saveArg
 	// flow is the name of the flow that makes the call, if one does.
 	flow string
+	// uploads says that the flow uploads files, so that addresses in answers
+	// can be credentials in ways the redactor doesn't know.
+	uploads bool
 	// missing are variables that aren't defined. Only calls of flows are sent
 	// with some.
 	missing []string

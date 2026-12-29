@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -47,6 +48,7 @@ import (
 	_ "google.golang.org/grpc/xds"
 
 	"github.com/fullstorydev/grpcui/internal"
+	"github.com/fullstorydev/grpcui/internal/upload"
 	"github.com/fullstorydev/grpcui/mcpserver"
 	"github.com/fullstorydev/grpcui/standalone"
 	"github.com/fullstorydev/grpcui/storage"
@@ -225,13 +227,18 @@ var (
 		change or delete data, so only use this with a server for development
 		or testing. Use -service or -method to limit which methods the
 		assistant can call.`))
+	mcpFiles = flags.String("mcp-files", "", prettify(`
+		A folder with files that an AI assistant may use in flows that upload
+		one, without asking you about each. You are asked about files that are
+		not in it. With -mcp-allow-all it can't use any others.`))
 	basePath = flags.String("base-path", "/", prettify(`
 		The path on which the web UI is exposed.
 		Defaults to slash ("/"), which is the root of the server.
 		Example: "/debug/grpcui".`))
-	allowHosts multiString
-	services   multiString
-	methods    multiString
+	allowHosts  multiString
+	uploadHosts multiString
+	services    multiString
+	methods     multiString
 
 	extraJS     multiString
 	extraCSS    multiString
@@ -294,6 +301,16 @@ func init() {
 		order given. If no import paths are given, all files (including all
 		imports) must be provided as -proto flags, and grpcui will attempt to
 		resolve all import statements from the set of file names given.`))
+	flags.Var(&uploadHosts, "upload-host", prettify(`
+		A host that flows may upload files to, such as "storage.example.com",
+		"localhost:9000" or "*.example.com". May be given several times.
+		Uploads go through grpcui, so whoever can open the web UI can reach
+		these hosts. "*" allows any host, and is the default if the web UI is
+		only for this computer: -bind is a loopback address, and -public-url and
+		-allow-host give no other name. Otherwise, uploads are off. "none" turns
+		them off.
+		You are asked before a file goes to a host that is only allowed by
+		"*".`))
 	flags.Var(&allowHosts, "allow-host", prettify(`
 		A host name (without a port) that the web UI also answers to. Without
 		this flag, it only answers requests whose Host header is localhost or an
@@ -502,6 +519,14 @@ func main() {
 	for _, h := range allowHosts {
 		if err := checkAllowedHost(h); err != nil {
 			fail(nil, "The -allow-host argument %q is not valid: %v.", h, err)
+		}
+	}
+	for _, h := range uploadHosts {
+		if h == noUploads && len(uploadHosts) == 1 {
+			break
+		}
+		if err := upload.CheckHost(h); err != nil {
+			fail(nil, "The -upload-host argument %q is not valid: %v.", h, err)
 		}
 	}
 	if *publicURL != "" {
@@ -811,6 +836,9 @@ func main() {
 	if examplesOpt != nil {
 		handlerOpts = append(handlerOpts, examplesOpt)
 	}
+	if hosts := chooseUploadHosts(append([]string{*bind}, allowHosts...), uploadHosts); len(hosts) > 0 {
+		handlerOpts = append(handlerOpts, standalone.WithUploads(hosts...))
+	}
 	handlerOpts = append(handlerOpts, standalone.EmitDefaults(*emitDefaults))
 	handlerOpts = append(handlerOpts, configureJSandCSS(extraJS, standalone.AddJSFile)...)
 	handlerOpts = append(handlerOpts, configureJSandCSS(extraCSS, standalone.AddCSSFile)...)
@@ -851,6 +879,7 @@ func main() {
 			ApprovalTimeout: floatSecondsToDuration(*mcpApprovalTimeout),
 			MaxCallTime:     floatSecondsToDuration(*maxTime),
 			SecretHeaders:   reflHeaders,
+			FilesDir:        homePath(*mcpFiles),
 			PageURL:         func() string { return pageURL },
 			Version:         version,
 		})
@@ -885,6 +914,8 @@ func main() {
 			// these hold the MCP token and what the assistant isn't shown, and
 			// some of them never end
 			private := *mcpEnabled && (r.URL.Path == "/mcp" || strings.HasPrefix(r.URL.Path, "/assistant/"))
+			// addresses that files are uploaded to are credentials, and files are large
+			private = private || r.URL.Path == "/upload" || strings.HasPrefix(r.URL.Path, "/upload/")
 			if verbosity > 1 && !private {
 				// TODO: the web form never sends binary request body; but maybe a custom
 				//  JS addition could, so maybe this should be a custom printer of the request
@@ -1097,6 +1128,36 @@ func runningArgs(proc string, self int) ([]string, error) {
 	return found, nil
 }
 
+// noUploads is the -upload-host argument that turns uploads off.
+const noUploads = "none"
+
+// chooseUploadHosts returns the hosts that flows may upload files to. Who can
+// open the web UI over the network, also through a reverse proxy, must not reach
+// hosts through it that the user didn't name. names are the -bind address and
+// the other names that the web UI answers to.
+func chooseUploadHosts(names, given []string) []string {
+	switch {
+	case len(given) == 1 && given[0] == noUploads:
+		return nil
+	case len(given) > 0:
+		return given
+	case !slices.ContainsFunc(names, func(n string) bool { return !isLoopback(n) }):
+		return []string{upload.AnyHost}
+	}
+	return nil
+}
+
+// homePath replaces a "~" at the start of a path, which shells leave there in
+// arguments such as -mcp-files=~/x.
+func homePath(path string) string {
+	if rest, ok := strings.CutPrefix(path, "~"); ok && (rest == "" || rest[0] == '/' || rest[0] == filepath.Separator) {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, rest)
+		}
+	}
+	return path
+}
+
 // checkMCPFlags checks the flags for the MCP server and returns the token, or
 // what is wrong.
 func checkMCPFlags() (token, problem string) {
@@ -1134,6 +1195,11 @@ func checkMCPFlags() (token, problem string) {
 	}
 	if *mcpAllowAll {
 		warn("The assistant can call every method in the web UI without asking you, also those that change or delete data (-mcp-allow-all).")
+	}
+	if *mcpFiles != "" {
+		if info, err := os.Stat(homePath(*mcpFiles)); err != nil || !info.IsDir() {
+			return "", fmt.Sprintf("The -mcp-files argument %q is not a folder.", *mcpFiles)
+		}
 	}
 	if len(prsvHeaders) > 0 {
 		warn("The -preserve-header argument doesn't apply to the assistant's calls.")

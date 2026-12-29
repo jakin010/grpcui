@@ -54,6 +54,8 @@ var (
 type grant struct {
 	how        string
 	showValues bool
+	// file is one that the user chose instead of the one in a preparedFile.
+	file *openFile
 }
 
 // request is something the user has to allow: a call, a run of a flow or an
@@ -145,10 +147,10 @@ func (a *approvals) refuse(ctx context.Context, err error) error {
 // ask returns once the user allowed the call, or an error if they didn't.
 func (a *approvals) ask(ctx context.Context, req request) (grant, error) {
 	if a.all {
-		return grant{approvedAll, true}, nil
+		return grant{how: approvedAll, showValues: true}, nil
 	}
 	if req.covered() {
-		return grant{approvedByRule, req.showsValues()}, nil
+		return grant{how: approvedByRule, showValues: req.showsValues()}, nil
 	}
 	id := make([]byte, 16)
 	_, _ = rand.Read(id) // never fails
@@ -332,7 +334,7 @@ func (a *approvals) answerLocked(ctx context.Context, id, decision string, showV
 		ap.result <- outcome{err: errDenied}
 	case decisionOnce:
 		a.takeLocked(ap)
-		ap.result <- outcome{grant: grant{approvedOnce, showValues}}
+		ap.result <- outcome{grant: grant{how: approvedOnce, showValues: showValues}}
 	case decisionAlways:
 		// mu stays locked, so that the call can't end otherwise after the
 		// permission was stored. If that fails, it keeps waiting.
@@ -348,7 +350,7 @@ func (a *approvals) answerLocked(ctx context.Context, id, decision string, showV
 			return err
 		}
 		a.takeLocked(ap)
-		ap.result <- outcome{grant: grant{approvedAlways, showValues}}
+		ap.result <- outcome{grant: grant{how: approvedAlways, showValues: showValues}}
 		// others that it covers don't need an answer anymore
 		for _, other := range slices.Clone(a.waiting) {
 			o, ok := other.req.rule()
@@ -357,10 +359,40 @@ func (a *approvals) answerLocked(ctx context.Context, id, decision string, showV
 			}
 			if other.req.coveredBy(perm) {
 				a.takeLocked(other)
-				other.result <- outcome{grant: grant{approvedByRule, perm.ShowValues}}
+				other.result <- outcome{grant: grant{how: approvedByRule, showValues: perm.ShowValues}}
 			}
 		}
 	}
+	return nil
+}
+
+// asksForFile reports whether a call with this id waits for a file.
+func (a *approvals) asksForFile(id string) bool {
+	waiting, _ := a.list()
+	return slices.ContainsFunc(waiting, func(ap *approval) bool {
+		_, ok := ap.req.(*preparedFile)
+		return ok && ap.id == id
+	})
+}
+
+// giveFile answers a preparedFile with another file, which the user chose in
+// the page.
+func (a *approvals) giveFile(id string, o *openFile) error {
+	a.mu.Lock()
+	i := slices.IndexFunc(a.waiting, func(ap *approval) bool { return ap.id == id })
+	if i < 0 {
+		a.mu.Unlock()
+		return errNotWaiting
+	}
+	ap := a.waiting[i]
+	if _, ok := ap.req.(*preparedFile); !ok {
+		a.mu.Unlock()
+		return errBadDecision
+	}
+	a.takeLocked(ap)
+	ap.result <- outcome{grant: grant{how: approvedOnce, file: o}}
+	a.mu.Unlock()
+	a.events.publish(topicState)
 	return nil
 }
 

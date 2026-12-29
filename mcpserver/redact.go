@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/fullstorydev/grpcui"
+	"github.com/fullstorydev/grpcui/internal/reqvars"
 	"github.com/fullstorydev/grpcui/storage"
 )
 
@@ -288,8 +289,13 @@ type span struct {
 // String returns s with the secrets in it replaced by their labels.
 func (r *redactor) String(s string) string {
 	if r.library != nil {
-		s = r.library.String(s)
+		s = r.library.replace(s)
 	}
+	// last, or a secret that is an address wouldn't be found any more
+	return reqvars.HideQueries(r.replace(s), false)
+}
+
+func (r *redactor) replace(s string) string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if l, ok := r.whole[s]; ok {
@@ -563,4 +569,15 @@ func marshal(v any) (json.RawMessage, error) {
 		return nil, err
 	}
 	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
+}
+
+// hideAddresses and hideAddressesJSON replace the queries of all web addresses,
+// for flows that upload files.
+func hideAddresses(s string) string { return reqvars.HideQueries(s, true) }
+
+func hideAddressesJSON(raw json.RawMessage) json.RawMessage {
+	if out, err := rewriteJSON(raw, false, hideAddresses, func(string) (string, bool) { return "", false }); err == nil {
+		return out
+	}
+	return json.RawMessage("null")
 }

@@ -85,6 +85,24 @@ Before the assistant adds flows or a saved request, a card shows each one with i
 If it wants to replace a flow of yours, the card says so and shows yours too. This can't be
 always allowed.
 
+### Files and uploads
+
+A [flow that uploads a file](rpc-flows.md#choose-a-file-and-upload-steps) asks the assistant
+which one. The assistant can suggest a file, by its path on the computer grpcui runs on, or
+let you choose one. It never gets what is in the file, only its name, size and type, and the
+checksums if it may see the values.
+
+- **A card for each file** shows its full path and size, and where the flow sends it. Allow it,
+  deny it, or choose another file in the page. This can't be always allowed. If there is no
+  file at a path, the assistant is told so without asking you.
+- **A card for each upload** shows the server, the address and the names of the headers before
+  anything is sent. **Always allow in …** covers later uploads to that server from any flow.
+  Servers you name with [`-upload-host`](command-line.md#uploads) don't ask.
+- With `-mcp-files ~/test-uploads`, the assistant sees the names of the files in that folder and
+  can use them, also in folders below it, without the first card. A link in it that leads
+  elsewhere counts as a file outside it.
+- The file has to stay as it was when it was chosen, or the upload fails.
+
 ### Allowing all calls
 
 ```shell
@@ -104,6 +122,8 @@ development or testing. What it means:
 - Your own calls in history stay hidden from the assistant, except for methods you *always
   allowed* with their values.
 - It can replace your flows with others of the same name.
+- It can't upload files, unless you give it a folder with `-mcp-files`. It can then send every file
+  in that folder to any server that `-upload-host` allows, without a card.
 - Nothing is added to **Always allowed**, so without the flag, grpcui asks you again.
 
 grpcui prints a warning when it starts, and the Assistant sheet shows one.
@@ -136,7 +156,7 @@ database, so they are gone after a restart.
 | `read_history` | Recent calls, the assistant's and yours. For your calls it sees which fields and headers were set, not their values, unless the method is allowed with values | no |
 | `list_flows` | Your flows, or the steps of one | no |
 | `run_flow` | Runs a flow or passkey flow until it ends or asks for something | unless allowed, or with `-mcp-allow-all` |
-| `continue_flow` | Answers what a run asks for, or stops it | no; the run was allowed |
+| `continue_flow` | Answers what a run asks for, or stops it | no; the run was allowed. But for [files and uploads](#files-and-uploads) |
 | `import_flows` | Adds or replaces flows | yes, except with `-mcp-allow-all`; not to only check them |
 | `export_flows` | Your flows as JSON, without the credentials in them | no |
 | `list_passkeys` | The site and user name of the passkeys grpcui made, also when the server chose them; never the private key | no |
@@ -162,7 +182,7 @@ header is one that gRPC sets itself (such as `user-agent`).
 
 `run_flow` runs a flow in grpcui itself, so no page has to be open for it, except to allow it.
 It returns when the flow ends, or when it needs something: a value for an *Ask the user*
-step, a choice from a list, or which passkey to use. The assistant then goes on with
+step, a choice from a list, a file, or which passkey to use. The assistant then goes on with
 `continue_flow`. A run that nobody answers for 30 minutes is stopped, and so is one whose
 request the assistant cancels while calls are being made.
 
@@ -220,6 +240,7 @@ Errors the tools return:
 | `unknown_method`, `unknown_variable`, `invalid_request`, `not_found` | Something in the request is wrong. |
 | `unknown_flow`, `ambiguous_flow`, `unknown_run`, `not_waiting` | There is no such flow or run, several flows have the name, or the run asks for nothing. |
 | `needs_browser` | The flow uses the passkeys of your device. |
+| `uploads_off`, `no_files` | The flow uploads a file, and `-upload-host` doesn't allow uploads, or `-mcp-allow-all` is on without `-mcp-files`. |
 | `not_your_environment`, `environment_selected`, `unknown_environment`, `too_many_environments` | The environment is yours, or can't be used or made now. |
 | `flows_changed`, `too_large`, `reload_failed` | Your flows changed while the import waited, the export is too large, or the server gave no schema. |
 | `no_schema`, `server_down` | grpcui has no methods yet, or can't reach the gRPC server. |
@@ -239,6 +260,8 @@ or `[hidden]`:
   and from the command line, and the MCP token;
 - in your saved requests and flows, also what is written in fields whose names suggest a
   credential, such as `password`;
+- what is after the `?` in web addresses that have a signature, token or similar there, and in
+  flows that upload a file, in all web addresses in answers;
 - secret values in hex, base64 or URL encoding, inside longer text too, if they are at least 4
   characters long.
 
@@ -285,6 +308,7 @@ removes its permissions.
 | `-mcp-token-file file` | A file with a token of at least 32 characters, which clients must send as `Authorization: Bearer …`. Required when `-bind` isn't a loopback address. |
 | `-mcp-approval-timeout seconds` | How long a call waits for you: 5 to 3600, 120 by default. |
 | `-mcp-allow-all` | Send every call without asking you. See [Allowing all calls](#allowing-all-calls). |
+| `-mcp-files folder` | A folder with files the assistant may upload without asking about each. See [Files and uploads](#files-and-uploads). |
 
 With a token:
 
@@ -320,4 +344,5 @@ h := standalone.Handler(ch, target, methods, files,
 
 `WithMCP` needs `WithStorage` with the same store. It serves `/mcp`, and `/assistant/` for the
 page. Only requests to `/mcp` can carry the token (`Options.BearerToken`); put your own login in
-front of the rest if others can reach it. `Options.AllowAll` is `-mcp-allow-all`.
+front of the rest if others can reach it. `Options.AllowAll` is `-mcp-allow-all`,
+and `Options.FilesDir` is `-mcp-files`. Flows can only upload files with `standalone.WithUploads`.

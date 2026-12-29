@@ -194,6 +194,21 @@ func (r *runner) run(ctx context.Context, call *preparedCall, g grant) (*answer,
 	if call.environment != "" {
 		ans.common.Environment = &call.environment
 	}
+	responses, headers, trailers := r.redact.messages(res.Responses), r.redact.headers(res.Headers), r.redact.headers(res.Trailers)
+	message, details := r.redact.String(res.Message), r.redact.messages(res.Details)
+	if call.uploads {
+		message = hideAddresses(message)
+		for _, list := range [][]json.RawMessage{responses, details} {
+			for i := range list {
+				list[i] = hideAddressesJSON(list[i])
+			}
+		}
+		for _, list := range [][]grpcui.Header{headers, trailers} {
+			for i := range list {
+				list[i].Value = hideAddresses(list[i].Value)
+			}
+		}
+	}
 	ans.hidden = replyHidden{
 		ResponseFields: fieldPaths(call.md.GetOutputType(), res.Responses),
 		HeaderNames:    r.names(res.Headers),
@@ -202,12 +217,12 @@ func (r *runner) run(ctx context.Context, call *preparedCall, g grant) (*answer,
 	ans.values = replyValues{
 		status: replyFullStatus{
 			replyStatus: replyStatus{res.Code, res.Name},
-			Message:     r.redact.String(res.Message),
-			Details:     r.redact.messages(res.Details),
+			Message:     message,
+			Details:     details,
 		},
-		Responses: r.redact.messages(res.Responses),
-		Headers:   r.redact.headers(res.Headers),
-		Trailers:  r.redact.headers(res.Trailers),
+		Responses: responses,
+		Headers:   headers,
+		Trailers:  trailers,
 	}
 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -270,12 +285,21 @@ func historyItem(host standalone.MCPHost, call *preparedCall, g grant, start tim
 	sent := []callHeader{}
 	for _, h := range call.headers {
 		if h.From != fromCommandLine {
+			if call.uploads {
+				h.Value = hideAddresses(h.Value)
+			}
 			sent = append(sent, h)
 		}
 	}
 	own := []grpcui.Header{}
 	for _, h := range call.ownHeaders {
 		own = append(own, grpcui.Header{Name: strings.TrimSpace(h.Name), Value: h.Value})
+	}
+	shown := slices.Clone(call.shown)
+	if call.uploads {
+		for i := range shown {
+			shown[i] = hideAddressesJSON(shown[i])
+		}
 	}
 	response := map[string]any{"responseMsgCount": ans.common.ResponseCount}
 	if st := ans.values.status.replyStatus; st.Code != 0 {
@@ -292,7 +316,7 @@ func historyItem(host standalone.MCPHost, call *preparedCall, g grant, start tim
 		"request": map[string]any{
 			"timeout_seconds": call.limits.Duration.Seconds(),
 			"metadata":        sent,
-			"data":            data(call.shown),
+			"data":            data(shown),
 		},
 		"ownMetadata":   own,
 		"template":      data(call.template),

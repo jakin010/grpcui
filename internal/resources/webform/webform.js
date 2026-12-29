@@ -815,6 +815,7 @@ window.initGRPCForm = function(cfg) {
     // unless its address can lead to different servers
     const serverID = cfg.serverID || target;
     const assistantURI = cfg.assistantURI || ""; // empty without -mcp
+    const uploadURI = cfg.uploadURI || ""; // empty if flows can't upload
     const grpcurlOptions = cfg.grpcurlOptions || "";
     const defaultMetadata = (cfg.defaultMetadata || []).map(m => ({name: m.name, value: m.value, enabled: true}));
 
@@ -6725,6 +6726,14 @@ window.initGRPCForm = function(cfg) {
             if (!includeMetadata && st.request) {
                 delete st.request.metadata;
             }
+            if (st.type === "upload" && !includeMetadata) {
+                (st.headers || []).forEach(m => {
+                    if (CREDENTIAL_RE.test(m.name || "") && !/^((bearer|basic)\s+)?\{\{[^}]*\}\}$/i.test((m.value || "").trim())) {
+                        m.value = "";
+                    }
+                });
+                st.url = hideQuery(st.url || "");
+            }
         });
         return {name: f.name, flow: flow};
     }
@@ -7346,7 +7355,7 @@ window.initGRPCForm = function(cfg) {
     // Saves a value into the selected environment ("env", the globals if
     // none is selected) or the globals ("global"), adding the variable if
     // needed.
-    async function setVariable(where, name, value) {
+    async function setVariable(where, name, value, secret) {
         const env = where === "env" && activeEnv() ? activeEnv() : globalEnv();
         if (!env.id) {
             throw new Error("Variables aren't loaded.");
@@ -7356,8 +7365,9 @@ window.initGRPCForm = function(cfg) {
         if (v) {
             v.value = value;
             v.enabled = true;
+            v.secret = v.secret || !!secret;
         } else {
-            vars.push({name: name, value: value, enabled: true, secret: /token|secret|password|key|auth/i.test(name)});
+            vars.push({name: name, value: value, enabled: true, secret: !!secret || /token|secret|password|key|auth/i.test(name)});
         }
         const saved = await updateEnvironment(env.id, {name: env.name, global: !!env.global, vars: vars});
         const i = environments.findIndex(e => e.id === env.id);
@@ -8606,11 +8616,50 @@ window.initGRPCForm = function(cfg) {
 
     // ----- calling the RPCs -----
 
+    // Copies a JSON value without the queries of web addresses in it: of those
+    // with a signature or another credential, or of all. Like
+    // reqvars.HideQueries.
+    const URL_QUERY_RE = /\bhttps?:(?:\\?\/){2}(?:[^\s"<>?#\\]|\\\/)+\?(?:[^\s"<>#\\]|\\\/|\\u00(?:26|27|3d|2b|25|2f|3f))+/gi;
+    const SIGNED_RE = /(?:^|[&;])(?:[^=&;]*(?:signature|credential|token|secret|passw)[^=&;]*|sig|key|api_?key|auth)=(?:[^&;{]|\{[^{])/i;
+    const isSigned = query => SIGNED_RE.test(query.replace(/\\u0026/g, "&").replace(/\\u003d/gi, "="));
+    function hideQueries(v, all) {
+        if (typeof v === "string") {
+            return v.replace(URL_QUERY_RE, u => {
+                const at = u.indexOf("?");
+                return all || isSigned(u.slice(at + 1)) ? u.slice(0, at) + "?…" : u;
+            });
+        }
+        if (Array.isArray(v)) {
+            return v.map(x => hideQueries(x, all));
+        }
+        if (v && typeof v === "object") {
+            const out = {};
+            Object.keys(v).forEach(k => {
+                out[hideQueries(k, all)] = hideQueries(v[k], all);
+            });
+            return out;
+        }
+        return v;
+    }
+
+    // The same for the address of an upload step, which can start with a
+    // variable. Like reqvars.HideQuery.
+    const queryStart = address => address.includes("?") ? address.indexOf("?") : address.indexOf("&");
+    function hideQuery(address) {
+        const at = queryStart(address);
+        return at >= 0 && isSigned(address.slice(at + 1)) ? address.slice(0, at + 1) + "…" : address;
+    }
+
+    // Names of headers that are likely to hold a credential. Like
+    // reqvars.Sensitive.
+    const CREDENTIAL_RE = /auth|token|secret|passw|pwd|key|cookie|session|credential|jwt|signature|bearer|(^|[^a-z])(pass|pin)([^a-z]|$)/i;
+
     // Calls one of a flow's RPCs with the given request body, sending the
     // method's inherited metadata plus the flow's own headers. Adds the call
     // to history. Returns {message} or {error}.
     // runVars: the variables of the RPC flow run making the call, if any.
-    async function callFlowRPC(call, data, runVars) {
+    // uploads: whether that flow uploads files.
+    async function callFlowRPC(call, data, runVars, uploads) {
         const problem = await settingsForSending();
         if (problem) {
             return {error: problem, raw: null, sent: data, missing: new Set()};
@@ -8623,8 +8672,9 @@ window.initGRPCForm = function(cfg) {
         data = substitute(isUnset(data) ? {} : data, vars, missing);
         const metadata = substituteMetadata(flattenMetadata(resolveMetadata(chainFor(call.service, call.method).concat([{key: "request", rows: own}])))
             .map(m => ({name: m.name, value: m.value})), vars, missing);
+        const sent = {timeout_seconds: req.timeout_secs, metadata: metadata, data: JSON.parse(JSON.stringify(data))};
         const historyItem = {
-            request: {timeout_seconds: req.timeout_secs, metadata: metadata, data: JSON.parse(JSON.stringify(data))},
+            request: uploads ? hideQueries(sent, true) : sent,
             ownMetadata: (req.metadata || []).slice(),
             service: call.service,
             method: call.method,
@@ -8878,7 +8928,7 @@ window.initGRPCForm = function(cfg) {
             // 1. begin
             steps.begin.set("running", "Calling the server…");
             const beginReq = f.begin.request || {};
-            const begin = await callFlowRPC(f.begin, isUnset(beginReq.data) ? {} : beginReq.data, out.runVars);
+            const begin = await callFlowRPC(f.begin, isUnset(beginReq.data) ? {} : beginReq.data, out.runVars, out.uploads);
             if (begin.error) {
                 fail(steps.begin, begin.error, begin.raw || undefined, begin.code);
                 return;
@@ -8980,7 +9030,7 @@ window.initGRPCForm = function(cfg) {
                 return;
             }
             steps.finish.set("running", "Calling the server…");
-            const finish = await callFlowRPC(f.finish, req.data, out.runVars);
+            const finish = await callFlowRPC(f.finish, req.data, out.runVars, out.uploads);
             if (finish.error) {
                 out.raw = finish.raw;
                 fail(steps.finish, finish.error, finish.raw || req.data, finish.code);
@@ -9020,8 +9070,14 @@ window.initGRPCForm = function(cfg) {
     // Runs a passkey flow, showing progress in steps (from passkeySteps).
     // Returns {ok: true, message, raw} with the finish response, or
     // {ok: false, error}.
-    async function executePasskeyFlow(item, steps, runVars) {
-        const out = {failure: null, finish: null, runVars: runVars};
+    async function executePasskeyFlow(item, steps, runVars, uploads) {
+        const out = {failure: null, finish: null, runVars: runVars, uploads: uploads};
+        if (uploads) {
+            const hide = v => hideQueries(v, true);
+            steps = Object.fromEntries(Object.entries(steps).map(([k, s]) => [k, {
+                el: s.el, add: (label, json) => s.add(label, hide(json)), set: (state, text, json, label) => s.set(state, hide(text), hide(json), label),
+            }]));
+        }
         await runPasskeyFlowSteps(item, steps, out);
         return out.finish && !out.failure ? Object.assign({ok: true}, out.finish)
             : {ok: false, error: out.failure || "The flow stopped.", code: out.code || "", message: out.message, raw: out.raw, method: out.method};
@@ -9660,6 +9716,12 @@ window.initGRPCForm = function(cfg) {
         if (st.type === "input") {
             return "Ask · " + (st.label || (st.var ? "{{" + st.var + "}}" : "a value"));
         }
+        if (st.type === "file") {
+            return "Choose a file" + (st.label ? " · " + st.label : "");
+        }
+        if (st.type === "upload") {
+            return "Upload the file";
+        }
         return (st.service || "?") + "/" + (st.method || "?");
     }
 
@@ -9830,15 +9892,219 @@ window.initGRPCForm = function(cfg) {
         });
     }
 
+    // ----- files and uploads (see internal/flows/upload.go) -----
+
+    function fileSize(n) {
+        const units = ["bytes", "KB", "MB", "GB", "TB"];
+        let i = 0;
+        let x = n;
+        while (x >= 1000 && i < units.length - 1) {
+            x /= 1000;
+            i++;
+        }
+        return i ? x.toFixed(x < 10 ? 1 : 0) + " " + units[i] : plural(n, "byte");
+    }
+
+    // Shows a form in a step's row. Resolves to what get returns, or null when
+    // the user stops the flow.
+    function askInRow(row, text, body, goLabel, get) {
+        return new Promise(resolve => {
+            const stop = h("button", {type: "button", class: "btn btn-ghost btn-sm"}, "Stop the flow");
+            const go = h("button", {type: "submit", class: "btn btn-primary btn-sm"}, goLabel);
+            const form = h("form", {class: "flow-input"}, body, h("div", {class: "flow-input-actions"}, stop, go));
+            row.set("waiting", text);
+            qs(".pk-step-json", row.el).appendChild(form);
+            form.addEventListener("submit", e => {
+                e.preventDefault();
+                const got = get();
+                if (got) {
+                    form.remove();
+                    resolve(got);
+                }
+            });
+            stop.addEventListener("click", () => {
+                form.remove();
+                resolve(null);
+            });
+        });
+    }
+
+    const SUM_FIELDS = ["sha256", "sha256_base64", "md5", "md5_base64"];
+
+    // Whether a file step needs the checksums, for which all of it is read.
+    function needsSums(st) {
+        const is = p => SUM_FIELDS.includes((p || "").trim());
+        return (st.extract || []).some(ex => !(ex.path || "").trim() || is(ex.path)) ||
+            (st.branches || []).some(b => is(b.when && b.when.field) || is(b.then && b.then.detailPath));
+    }
+
+    async function runFileStep(st, row, runVars, run) {
+        const label = st.label ? String(substitute(st.label, resolveVars(runVars))) : "Which file?";
+        const input = h("input", {type: "file", class: "input input-sm", "aria-label": label});
+        const file = await askInRow(row, "Waiting for a file…", [h("div", {class: "dlg-label", text: label}), input], "Continue", () => {
+            const f = input.files && input.files[0];
+            if (!f) {
+                input.click();
+            }
+            return f;
+        });
+        if (!file) {
+            return {stopped: true};
+        }
+        const message = {name: file.name, size: file.size, type: file.type || "application/octet-stream"};
+        if (needsSums(st)) {
+            row.set("running", "Reading the file…");
+            Object.assign(message, await fileSums(file));
+        }
+        run.files.set(st.id, file);
+        return {message: message};
+    }
+
+    // The checksums come from grpcui: browsers have no MD5, and would need the
+    // whole file in memory.
+    async function fileSums(file) {
+        if (!uploadURI) {
+            throw new Error("This grpcui doesn't allow uploads, which checksums of files need. See its -upload-host argument.");
+        }
+        let resp;
+        try {
+            resp = await fetch(uploadURI + "/sums", {method: "POST", headers: requestHeaders(uploadURI + "/sums", "POST", false), body: file, credentials: "same-origin"});
+        } catch (e) {
+            throw new Error("Couldn't read the file. It may have changed since you chose it.");
+        }
+        if (!resp.ok) {
+            throw new Error((await resp.text()).trim() || "HTTP " + resp.status);
+        }
+        return resp.json();
+    }
+
+    // The servers that files may be sent to without asking again, in this
+    // browser.
+    const UPLOAD_HOSTS_KEY = "grpcui-upload-hosts";
+    function uploadHosts() {
+        const list = storage.getJSON(UPLOAD_HOSTS_KEY, []);
+        return Array.isArray(list) ? list : [];
+    }
+
+    async function runUploadStep(st, row, runVars, run) {
+        const at = run.steps.findIndex(x => x.id === st.file && x.type === "file");
+        if (at < 0) {
+            return {error: "The step that chooses the file for this upload no longer exists."};
+        }
+        const file = run.files.get(st.file);
+        if (!file) {
+            return {error: "Step " + (at + 1) + " hasn't chosen a file yet."};
+        }
+        const vars = resolveVars(runVars);
+        // unlike a call, this sends nothing if a variable isn't defined: the
+        // address would lead elsewhere
+        const missing = new Set();
+        const fill = v => substituteText(v || "", vars, missing);
+        const from = (st.headersFrom || "").trim();
+        const spec = {
+            method: st.method || "PUT",
+            url: fill(st.url),
+            headersFrom: fill(from && !from.includes("{{") ? "{{" + from + "}}" : from),
+            headers: (st.headers || []).filter(m => m.enabled !== false && (m.name || "").trim()).map(m => ({name: fill(m.name), value: fill(m.value)})),
+            size: file.size,
+        };
+        if (missing.size) {
+            return {error: "Nothing was uploaded, because " + Array.from(missing).map(n => "{{" + n + "}}").join(", ") + " isn't defined.", missing: missing};
+        }
+        if (!uploadURI) {
+            return {error: "This grpcui doesn't allow uploads. See its -upload-host argument."};
+        }
+        const to = await api(uploadURI + "/check", {method: "POST", body: spec});
+        if (run.closed) {
+            return {stopped: true}; // there is no way to stop it any more
+        }
+        if (to.error) {
+            return {error: to.error};
+        }
+        if (!to.listed && !uploadHosts().includes(to.origin)) {
+            const keep = h("input", {type: "checkbox", class: "checkbox"});
+            const ok = await askInRow(row, "Waiting for you…", [
+                h("div", {class: "dlg-label"}, "Send " + file.name + " (" + fileSize(file.size) + ") to ", h("strong", {class: "mono", text: to.origin}), "?"),
+                h("div", {class: "muted text-sm mono flow-upload-target", text: spec.method + " " + to.target}),
+                to.headers.length ? h("div", {class: "muted text-sm", text: "With the headers " + to.headers.join(", ")}) : null,
+                h("label", {class: "dlg-choice"}, keep, h("span", {text: "Don't ask again for this server"})),
+            ], "Upload", () => true);
+            if (!ok) {
+                return {stopped: true};
+            }
+            if (keep.checked) {
+                storage.set(UPLOAD_HOSTS_KEY, JSON.stringify(uploadHosts().concat([to.origin])));
+            }
+        }
+        const res = await sendFile(spec, file, row);
+        if (!res) {
+            return {stopped: true};
+        }
+        res.origin = to.origin;
+        return res;
+    }
+
+    // Sends the file through grpcui, since storage servers rarely allow other
+    // sites' pages. Resolves to the step's result, or null if it was stopped.
+    function sendFile(spec, file, row) {
+        return new Promise(resolve => {
+            const xhr = new XMLHttpRequest();
+            const bar = h("progress", {class: "flow-upload-bar", max: "100", value: "0", "aria-label": "Uploaded"});
+            const stop = h("button", {type: "button", class: "btn btn-ghost btn-sm"}, "Stop the upload");
+            const box = h("div", {class: "flow-input"}, bar, h("div", {class: "flow-input-actions"}, stop));
+            row.set("running", "Uploading " + file.name + "…");
+            qs(".pk-step-json", row.el).appendChild(box);
+            const end = res => {
+                box.remove();
+                resolve(res);
+            };
+            stop.addEventListener("click", () => {
+                xhr.abort();
+                end(null);
+            });
+            const text = qs(".pk-step-detail", row.el);
+            xhr.upload.addEventListener("progress", e => {
+                const part = e.total ? Math.min(100, Math.floor(100 * e.loaded / e.total)) : 0;
+                bar.value = part;
+                text.textContent = part < 100 ? "Uploading " + file.name + ": " + part + "% of " + fileSize(file.size) : "Waiting for the server to answer…";
+            });
+            xhr.addEventListener("load", () => {
+                if (xhr.status !== 200) {
+                    end({error: (xhr.responseText || "").trim() || "HTTP " + xhr.status});
+                    return;
+                }
+                const r = JSON.parse(xhr.responseText);
+                end({error: r.error, code: r.code, message: r.message, raw: {headers: r.headers, trailers: []}});
+            });
+            // also if the file was changed or removed meanwhile
+            xhr.addEventListener("error", () => end({error: "Couldn't send the file to grpcui. Check that it's still running and that the file hasn't changed."}));
+            xhr.open("POST", uploadURI);
+            const headers = requestHeaders(uploadURI, "POST", false);
+            Object.keys(headers).forEach(k => xhr.setRequestHeader(k, headers[k]));
+            const form = new FormData();
+            form.append("spec", JSON.stringify(spec));
+            form.append("file", file);
+            xhr.send(form);
+        });
+    }
+
+    // ----- running a step -----
+
     // Runs one step. Returns {message, raw, error, code, sent, missing,
-    // schema, stopped}.
-    async function runFlowStep(st, row, runVars) {
+    // schema, stopped}. run has the steps and the files chosen so far.
+    async function runFlowStep(st, row, runVars, run) {
         if (st.type === "input") {
             const got = await askInput(st, row, runVars);
             if (!got) {
                 return {stopped: true};
             }
             return {message: got.item && typeof got.item === "object" ? got.item : {value: got.value}, inputValue: got.value};
+        }
+        if (st.type === "file") {
+            return runFileStep(st, row, runVars, run);
+        }
+        if (st.type === "upload") {
+            return runUploadStep(st, row, runVars, run);
         }
         if (st.type === "passkey") {
             const pf = passkeyFlowFor(st);
@@ -9851,7 +10117,7 @@ window.initGRPCForm = function(cfg) {
             row.set("running", "Running " + pf.name + "…");
             const sub = passkeySteps(pf);
             qs(".pk-step-main", row.el).appendChild(h("ol", {class: "pk-steps pk-substeps"}, Object.values(sub).map(s => s.el)));
-            const res = await executePasskeyFlow(pf, sub, runVars);
+            const res = await executePasskeyFlow(pf, sub, runVars, run.uploads);
             return res.ok ? {message: res.message, raw: res.raw}
                 : {error: res.error, code: res.code, message: res.message, raw: res.raw, method: res.method};
         }
@@ -9860,7 +10126,7 @@ window.initGRPCForm = function(cfg) {
         }
         row.set("running", "Calling the server…");
         const req = st.request || {};
-        return callFlowRPC({service: st.service, method: st.method, request: req}, isUnset(req.data) ? {} : req.data, runVars);
+        return callFlowRPC({service: st.service, method: st.method, request: req}, isUnset(req.data) ? {} : req.data, runVars, run.uploads);
     }
 
     async function runRpcFlow(item) {
@@ -9915,8 +10181,10 @@ window.initGRPCForm = function(cfg) {
         });
         // closing the dialog while a step waits for input stops the flow
         let closed = false;
+        const uploads = steps.some(st => st.type === "upload");
+        const run = {steps: steps, files: new Map(), uploads: uploads, closed: false};
         dlg.addEventListener("close", () => {
-            closed = true;
+            closed = run.closed = true;
             qsa(".flow-input .btn-ghost", dlg).forEach(b => b.click());
             dlg.remove();
         });
@@ -9929,6 +10197,12 @@ window.initGRPCForm = function(cfg) {
         // this run's own variables, used only by its steps
         const runVars = new Map();
         const setVars = [];
+        // addresses that files are uploaded to are credentials, whatever is in
+        // their query
+        const hide = v => uploads ? hideQueries(v, true) : v;
+        const namesIn = get => new Set(steps.filter(st => st.type === "upload").flatMap(st => Array.from(get(st.url || "").matchAll(VAR_RE), m => m[1])));
+        const addresses = namesIn(url => url), queries = namesIn(url => queryStart(url) < 0 ? "" : url.slice(queryStart(url)));
+        const isCredential = (name, value) => queries.has(name) || addresses.has(name) && /[?&=]|:\/\/[^/]*@/.test(value);
         // how the run ended: {kind: "success" | "outcome" | "fail" |
         // "stopped", text, detail}
         let end = null;
@@ -9937,7 +10211,7 @@ window.initGRPCForm = function(cfg) {
             runVars.set(name, value);
             let where = "this run only";
             if (saveTo === "env" || saveTo === "global") {
-                where = await setVariable(saveTo, name, value);
+                where = await setVariable(saveTo, name, value, isCredential(name, value));
             }
             setVars.push({name: name, value: value, where: where});
             return where;
@@ -9954,9 +10228,9 @@ window.initGRPCForm = function(cfg) {
                 runVars.set(g.var, value);
                 let where = "this run only";
                 if (g.saveTo === "env" || g.saveTo === "global") {
-                    where = await setVariable(g.saveTo, g.var, value);
+                    where = await setVariable(g.saveTo, g.var, value, isCredential(g.var, value));
                 }
-                genVars.push({name: g.var, value: value, where: where});
+                genVars.push({name: g.var, value: hide(value), where: where});
             }
             if (genVars.length) {
                 genEl.replaceChildren(h("h3", {class: "md-title", text: "Generated for this run"}),
@@ -9981,7 +10255,7 @@ window.initGRPCForm = function(cfg) {
                 const row = rowFor(pc);
                 let result;
                 try {
-                    result = await runFlowStep(st, row, runVars);
+                    result = await runFlowStep(st, row, runVars, run);
                 } catch (e) {
                     result = {error: e.message || String(e)};
                 }
@@ -10041,7 +10315,7 @@ window.initGRPCForm = function(cfg) {
                         }
                     }
                 }
-                const error = result.error || (problems.length ? "Couldn't save variables: " + problems.join("; ") : "");
+                const error = hide(result.error || (problems.length ? "Couldn't save variables: " + problems.join("; ") : ""));
 
                 // what the step's row says
                 const notes = [];
@@ -10077,7 +10351,7 @@ window.initGRPCForm = function(cfg) {
                         }
                     } else if (t.end === "outcome") {
                         const detail = t.detailPath && result.message ? getPath(result.message, t.detailPath) : undefined;
-                        end = {kind: "outcome", text: t.label || ("Ended at step " + n), detail: detail === undefined ? "" : typeof detail === "string" ? detail : JSON.stringify(detail)};
+                        end = {kind: "outcome", text: t.label || ("Ended at step " + n), detail: detail === undefined ? "" : typeof detail === "string" ? hide(detail) : JSON.stringify(hide(detail))};
                         notes.push(why + ", the flow ends here");
                     } else if (t.end === "success") {
                         end = {kind: "success"};
@@ -10088,7 +10362,7 @@ window.initGRPCForm = function(cfg) {
                     }
                 }
                 const failedHere = error && (!branch || (branch.then && branch.then.end === "fail"));
-                const shown = result.message !== undefined ? result.message : result.raw || undefined;
+                const shown = hide(result.message !== undefined ? result.message : result.raw || undefined);
                 if (failedHere) {
                     row.set("failed", [error].concat(notes).join(" · ") + (st.onError === "continue" && !branch ? " (kept going)" : ""), shown, result.message ? "Response" : "What happened");
                 } else if (branch) {
@@ -10096,13 +10370,21 @@ window.initGRPCForm = function(cfg) {
                 } else {
                     row.set("done", notes.join(" · ") || "Done", st.type === "input" ? undefined : shown, "Response");
                 }
-                const violations = result.message !== undefined ? findViolations(result.message)
-                    : findViolations(result.raw && result.raw.error && (result.raw.error.details || []).map(d => d.message), true);
+                const violations = result.message !== undefined ? findViolations(hide(result.message))
+                    : findViolations(hide(result.raw && result.raw.error && (result.raw.error.details || []).map(d => d.message)), true);
                 if (violations.length) {
                     qs(".pk-step-detail", row.el).after(violationList(violations));
                 }
                 if (result.sent !== undefined) {
-                    row.add("Request sent", result.sent);
+                    row.add("Request sent", hide(result.sent));
+                }
+                if (result.origin && uploadHosts().includes(result.origin)) {
+                    const forget = h("button", {type: "button", class: "btn btn-ghost btn-xs"}, "Ask again before sending to " + result.origin);
+                    forget.addEventListener("click", () => {
+                        storage.set(UPLOAD_HOSTS_KEY, JSON.stringify(uploadHosts().filter(x => x !== result.origin)));
+                        forget.remove();
+                    });
+                    qs(".pk-step-json", row.el).appendChild(forget);
                 }
                 if (end) {
                     break;
@@ -10121,7 +10403,7 @@ window.initGRPCForm = function(cfg) {
             if (debug) {
                 console.trace(e);
             }
-            end = {kind: "fail", text: e.message || String(e)};
+            end = {kind: "fail", text: hide(e.message || String(e))};
         } finally {
             qsa(".pk-step", list).forEach(r => {
                 if (r.dataset.state === "pending") {
@@ -10136,7 +10418,7 @@ window.initGRPCForm = function(cfg) {
             varsEl.replaceChildren(h("h3", {class: "md-title", text: "Variables saved"}),
                 h("div", {class: "flow-vars-list"}, setVars.map(v => h("div", {class: "flow-var"},
                     h("span", {class: "mono", text: "{{" + v.name + "}}"}),
-                    h("span", {class: "mono muted", text: maskValue(v.value), title: v.value}),
+                    h("span", {class: "mono muted", text: maskValue(hide(v.value)), title: hide(v.value)}),
                     h("span", {class: "badge badge-outline", text: v.where})))));
         }
         end = end || {kind: "success"};
@@ -10333,6 +10615,58 @@ window.initGRPCForm = function(cfg) {
             return out;
         }
 
+        // plain options for the paths of steps without a schema
+        const FILE_FIELDS = {name: "the file name", size: "in bytes", type: "such as video/mp4", sha256: "checksum in hex", sha256_base64: "checksum in base64",
+            md5: "checksum in hex", md5_base64: "checksum in base64, for Content-MD5"};
+        const HTTP_STATUSES = ["400", "403", "404", "409", "411", "412", "413", "500", "503"];
+        const statusList = h("datalist", {id: "gu-flow-statuses-" + (++flowSeq)}, HTTP_STATUSES.map(c => h("option", {value: c})));
+
+        function fileStepFields(st, nameIn) {
+            const label = h("input", {class: "input input-sm", value: st.label || "", placeholder: "The video to upload", "aria-label": "What to ask"});
+            label.addEventListener("input", () => {
+                st.label = label.value.trim() || undefined;
+                nameIn.placeholder = stepLabel(Object.assign({}, st, {name: ""}));
+            });
+            return [labelled("Ask for", label, "The flow pauses here until you choose a file. Put this before the call that needs its name or size.")];
+        }
+
+        function uploadStepFields(st) {
+            const files = steps.filter(x => x.type === "file");
+            const file = h("select", {class: "select input-sm", "aria-label": "File"},
+                h("option", {value: "", text: files.length ? "Choose a step…" : "Add a “Choose a file” step first"}),
+                files.map(x => h("option", {value: x.id, text: (steps.indexOf(x) + 1) + ". " + stepLabel(x), selected: x.id === st.file})));
+            const method = h("select", {class: "select input-sm", "aria-label": "HTTP method"}, ["PUT", "POST"].map(m => h("option", {value: m, text: m, selected: m === (st.method || "PUT")})));
+            const url = h("input", {class: "input input-sm mono", value: st.url || "", placeholder: "{{uploadUrl}}", "aria-label": "Address", spellcheck: "false"});
+            const from = h("input", {class: "input input-sm mono", value: st.headersFrom || "", placeholder: "{{uploadHeaders}} (optional)", "aria-label": "Variable with headers", spellcheck: "false"});
+            file.addEventListener("change", () => {
+                st.file = file.value;
+            });
+            method.addEventListener("change", () => {
+                st.method = method.value;
+            });
+            url.addEventListener("input", () => {
+                st.url = url.value.trim();
+            });
+            from.addEventListener("input", () => {
+                st.headersFrom = from.value.trim() || undefined;
+            });
+            st.headers = (st.headers || []).map(m => ({name: m.name || "", value: m.value || "", enabled: m.enabled !== false}));
+            const cont = h("input", {type: "checkbox", class: "checkbox", checked: st.onError === "continue"});
+            cont.addEventListener("change", () => {
+                st.onError = cont.checked ? "continue" : undefined;
+            });
+            return [
+                labelled("File", file),
+                labelled("Send to", h("div", {class: "flow-upload-to"}, method, url), "An address the server gave out, saved by an earlier step. What is after the ? stays hidden in results and history."),
+                labelled("Headers from", from, "A variable that holds a map of headers from the server's answer, if there is one."),
+                h("details", {class: "flow-md", open: st.headers.length > 0},
+                    h("summary", {text: "Headers for the upload"}),
+                    h("p", {class: "muted text-sm", text: "Such as Content-Type: {{fileType}}. Only these are sent, never the metadata of your calls."}),
+                    metadataEditor(st.headers, () => {})),
+                h("label", {class: "dlg-choice"}, cont, h("span", {text: "Keep going if this step fails"})),
+            ];
+        }
+
         const codesList = h("datalist", {id: "gu-flow-codes-" + (++flowSeq)}, GRPC_CODES.slice(1).map(c => h("option", {value: c})));
 
         function inputStepFields(st, nameIn) {
@@ -10404,8 +10738,8 @@ window.initGRPCForm = function(cfg) {
                 const outBox = h("div", {class: "flow-ex-sub"}, label, detail);
                 const sync = () => {
                     val.hidden = kind.value === "error";
-                    val.setAttribute("list", kind.value === "code" ? codesList.id : dl.id);
-                    val.placeholder = kind.value === "code" ? "ALREADY_EXISTS" : "waiting";
+                    val.setAttribute("list", kind.value === "code" ? (st.type === "upload" ? statusList.id : codesList.id) : dl.id);
+                    val.placeholder = kind.value === "code" ? (st.type === "upload" ? "403" : "ALREADY_EXISTS") : "waiting";
                     b.when = kind.value === "error" ? {error: true} : kind.value === "code" ? {code: val.value.trim().toUpperCase()} : {field: val.value.trim()};
                     const [k, rest] = [then.value.slice(0, then.value.indexOf(":")), then.value.slice(then.value.indexOf(":") + 1)];
                     b.then = k === "goto" ? {goto: rest} : {end: rest};
@@ -10438,7 +10772,7 @@ window.initGRPCForm = function(cfg) {
                 h("h3", {class: "md-title", text: "Then go"}),
                 h("p", {class: "muted text-sm", text: "The first branch that matches decides. Otherwise the flow goes to the next step, or stops if this one failed. " +
                     "A response field is set when that case of a oneof came back."}),
-                listEl, add, codesList);
+                listEl, add, codesList, statusList);
         }
 
         const refreshCheck = h("input", {type: "checkbox", class: "checkbox", checked: !!item.flow.offerOnUnauthenticated});
@@ -10487,7 +10821,7 @@ window.initGRPCForm = function(cfg) {
             };
             const head = h("div", {class: "flow-step-head"},
                 h("span", {class: "flow-step-num", text: String(i + 1)}),
-                h("span", {class: "badge badge-secondary", text: st.type === "passkey" ? "passkey" : st.type === "input" ? "ask" : "rpc"}),
+                h("span", {class: "badge badge-secondary", text: {passkey: "passkey", input: "ask", file: "file", upload: "upload"}[st.type] || "rpc"}),
                 nameIn,
                 btn("arrow-up", "Move up", () => move(i, -1), i === 0),
                 btn("arrow-down", "Move down", () => move(i, 1), i === steps.length - 1),
@@ -10499,6 +10833,11 @@ window.initGRPCForm = function(cfg) {
 
             const dl = h("datalist", {id: "gu-flow-paths-" + (++flowSeq)});
             async function refreshPaths() {
+                if (st.type === "file" || st.type === "upload") {
+                    const fields = st.type === "file" ? FILE_FIELDS : {status: "such as 200", body: "the answer", ETag: "header", Location: "header"};
+                    dl.replaceChildren(...Object.keys(fields).map(k => h("option", {value: k, text: fields[k]})));
+                    return;
+                }
                 let svc = st.service;
                 let m = st.method;
                 if (st.type === "passkey") {
@@ -10521,6 +10860,10 @@ window.initGRPCForm = function(cfg) {
             const body = h("div", {class: "flow-step-body"});
             if (st.type === "input") {
                 body.append(...inputStepFields(st, nameIn));
+            } else if (st.type === "file") {
+                body.append(...fileStepFields(st, nameIn));
+            } else if (st.type === "upload") {
+                body.append(...uploadStepFields(st));
             } else if (st.type === "passkey") {
                 const sel = h("select", {class: "select input-sm"},
                     h("option", {value: "", text: flows.length ? "Choose a passkey flow…" : "No passkey flows yet"}),
@@ -10609,13 +10952,13 @@ window.initGRPCForm = function(cfg) {
             function exRow(ex) {
                 const v = h("input", {class: "input input-sm mono", placeholder: "variable", value: ex.var || "", "aria-label": "Variable name", spellcheck: "false"});
                 const from = h("select", {class: "select input-sm", "aria-label": "Take the value from"},
-                    h("option", {value: "response", text: "response field"}),
-                    h("option", {value: "header", text: "header"}),
-                    h("option", {value: "trailer", text: "trailer"}));
+                    h("option", {value: "response", text: st.type === "file" ? "file detail" : "response field"}),
+                    st.type === "file" ? null : h("option", {value: "header", text: "header"}),
+                    st.type === "file" || st.type === "upload" ? null : h("option", {value: "trailer", text: "trailer"}));
                 from.value = ex.from || "response";
                 const path = h("input", {class: "input input-sm mono", value: ex.path || "", list: dl.id, "aria-label": "Field path or header name", spellcheck: "false"});
                 const setPh = () => {
-                    path.placeholder = from.value === "response" ? "field.path (empty: whole message)" : "header name";
+                    path.placeholder = from.value !== "response" ? (st.type === "upload" ? "ETag" : "header name") : st.type === "file" ? "size" : st.type === "upload" ? "status" : "field.path (empty: whole message)";
                 };
                 setPh();
                 const save = h("select", {class: "select input-sm", "aria-label": "Save it to"},
@@ -10689,7 +11032,7 @@ window.initGRPCForm = function(cfg) {
             st.extract.forEach(ex => exList.appendChild(exRow(ex)));
             const addEx = h("button", {type: "button", class: "btn btn-ghost btn-xs md-add"}, icon("plus", 14), "Save a value as a variable");
             addEx.addEventListener("click", () => {
-                const ex = {var: "", from: "response", path: "", saveTo: "env"};
+                const ex = {var: "", from: st.type === "upload" ? "header" : "response", path: "", saveTo: st.type === "file" || st.type === "upload" ? "flow" : "env"};
                 st.extract.push(ex);
                 const el = exRow(ex);
                 exList.appendChild(el);
@@ -10721,13 +11064,28 @@ window.initGRPCForm = function(cfg) {
             steps.push({id: newStepId(), type: "input", var: "", label: "", saveTo: "flow", extract: []});
             render();
         });
+        const addFile = h("button", {type: "button", class: "btn btn-outline btn-xs", disabled: !uploadURI}, icon("plus", 13), "Choose a file");
+        addFile.addEventListener("click", () => {
+            syncAreas();
+            const ex = (name, path) => ({var: name, from: "response", path: path, saveTo: "flow"});
+            steps.push({id: newStepId(), type: "file", extract: [ex("fileName", "name"), ex("fileSize", "size"), ex("fileType", "type")]});
+            render();
+        });
+        const addUpload = h("button", {type: "button", class: "btn btn-outline btn-xs", disabled: !uploadURI}, icon("upload", 13), "Upload");
+        addUpload.addEventListener("click", () => {
+            syncAreas();
+            const files = steps.filter(x => x.type === "file");
+            steps.push({id: newStepId(), type: "upload", method: "PUT", url: "", file: files.length ? files[files.length - 1].id : "", extract: []});
+            render();
+        });
         render();
 
         return openFormDialog({
             title: item.id ? "Edit flow" : "New flow",
             description: "Steps run in order, unless a branch says otherwise. Use {{name}} in a request or header for a variable, including one an earlier step saved.",
             className: "dialog-wide flow-editor",
-            body: [nameF.el, genBox, list, h("div", {class: "flow-add"}, h("span", {class: "muted text-sm", text: "Add a step:"}), addRpc, addPk, addAsk),
+            body: [nameF.el, genBox, list, h("div", {class: "flow-add"}, h("span", {class: "muted text-sm", text: "Add a step:"}), addRpc, addPk, addAsk, addFile, addUpload),
+                uploadURI ? null : h("p", {class: "muted text-sm", text: "This grpcui doesn't allow uploads. See its -upload-host argument."}),
                 refreshBox],
             submitLabel: "Save",
             onSubmit: async () => {
@@ -10807,6 +11165,30 @@ window.initGRPCForm = function(cfg) {
                                 throw new Error(n + ": say which variable holds the list to choose from.");
                             }
                             base.choices = JSON.parse(JSON.stringify(st.choices));
+                        }
+                        return base;
+                    }
+                    if (st.type === "file") {
+                        if (st.label) {
+                            base.label = st.label;
+                        }
+                        return base;
+                    }
+                    if (st.type === "upload") {
+                        if (!steps.some(x => x.type === "file" && x.id === st.file)) {
+                            throw new Error(n + ": choose the step that asks for the file.");
+                        }
+                        if (!st.url) {
+                            throw new Error(n + ": say where to send the file.");
+                        }
+                        Object.assign(base, {file: st.file, method: st.method || "PUT", url: st.url});
+                        if (st.headersFrom) {
+                            base.headersFrom = st.headersFrom;
+                        }
+                        const own = (st.headers || []).filter(m => m.name && m.name.trim())
+                            .map(m => ({name: m.name.trim(), value: m.value || "", enabled: m.enabled !== false}));
+                        if (own.length) {
+                            base.headers = own;
                         }
                         return base;
                     }
@@ -10915,7 +11297,7 @@ window.initGRPCForm = function(cfg) {
             return h("div", {class: "saved-item pk-item"},
                 h("div", {class: "saved-main"},
                     h("div", {class: "saved-name"}, x.name, " ", h("span", {class: "badge badge-secondary", text: plural(steps.length, "step")})),
-                    h("div", {class: "saved-meta mono", text: steps.map(st => st.name || (st.type === "passkey" ? "passkey" : st.method)).join(" → ") || "no steps"})),
+                    h("div", {class: "saved-meta mono", text: steps.map(st => st.name || {passkey: "passkey", input: "ask", file: "file", upload: "upload"}[st.type] || st.method).join(" → ") || "no steps"})),
                 h("div", {class: "hist-actions"}, run, edit, dup, del));
         });
         v.list.replaceChildren(...(items.length ? items : [h("p", {class: "muted text-sm",
@@ -11261,6 +11643,9 @@ window.initGRPCForm = function(cfg) {
                 : secret[0] === "[" ? ["Puts the value of your header ", strong(secret.slice(1, -1))] : ["Puts the secret ", strong(secret)];
             const place = rest.slice(at + 1);
             const where = place.slice(place.indexOf(":") + 1);
+            if (place === "address:" || place === "headers:") {
+                return puts.concat([place === "address:" ? " in the address of the upload" : " in the headers of the upload"]);
+            }
             if (place.startsWith("header:")) {
                 return puts.concat(where === "{name}" ? [" in the name of a header"]
                     : [" in the header ", mono(where)]);
@@ -11282,6 +11667,12 @@ window.initGRPCForm = function(cfg) {
 
     // What the card says the assistant wants.
     function askWants(ap) {
+        if (ap.kind === "file") {
+            return {what: "use a file", name: showHidden(ap.file.path || ap.file.flow)};
+        }
+        if (ap.kind === "upload") {
+            return {what: "upload a file", name: showHidden(ap.upload.origin)};
+        }
         const what = ap.kind === "flow" ? "run a flow" : ap.kind !== "import" ? "call a method"
             : ap.import.every(x => x.type === "saved") ? "save a request" : "import " + plural(ap.import.length, "flow");
         const name = ap.kind === "flow" ? ap.flow.name : ap.kind === "import" ? ap.import[0].name : ap.method;
@@ -11324,6 +11715,10 @@ window.initGRPCForm = function(cfg) {
                 c.passkeyFlow && f.type !== "passkey" ? h("span", {class: "muted text-sm", text: " in the passkey flow " + showHidden(c.passkeyFlow)}) : null,
                 c.missing ? h("span", {class: "muted text-sm", text: " (not on this server)"}) : null,
                 c.uses.map(u => h("div", {class: "text-sm ask-use"}, useText(u)))])),
+            f.uploads.length ? list("Uploads a file to", f.uploads.map(u => [
+                h("span", {class: "mono", text: u.method + " " + showHidden(u.url)}),
+                u.uses.map(x => h("div", {class: "text-sm ask-use"}, useText(x)))])) : null,
+            f.uploads.length ? h("p", {class: "muted text-sm", text: "You are asked again before a file goes to a server you haven't allowed."}) : null,
             f.uses.length ? list("Also", f.uses.map(useText)) : null,
             f.passes ? h("p", {class: "muted text-sm", text: "Later calls can send what earlier answers have in them. The definition shows where."}) : null,
             askVariables(f.variables),
@@ -11347,8 +11742,28 @@ window.initGRPCForm = function(cfg) {
             x.before ? askDefinition("Yours, which is lost", x.before) : null));
     }
 
+    // A file that a flow of the assistant wants, and where one goes.
+    function askFileBody(ap) {
+        const f = ap.file || ap.upload;
+        const badges = h("div", {class: "ask-badges"},
+            h("span", {class: "badge " + (ap.environment ? "badge-secondary" : "badge-outline"), text: envLabel(ap.environment)}),
+            h("span", {class: "badge badge-outline", text: "Flow " + showHidden(f.flow)}));
+        const file = f.path ? [h("div", {class: "md-title", text: "File"}),
+            h("div", {class: "mono ask-path", text: showHidden(f.path)}), h("div", {class: "muted text-sm", text: fileSize(f.size)})] : null;
+        if (ap.kind === "upload") {
+            return [h("div", {class: "ask-method mono", text: showHidden(f.origin)}), badges, file,
+                h("div", {class: "md-title", text: "Sent to"}),
+                h("div", {class: "mono ask-path", text: f.method + " " + showHidden(f.target)}),
+                f.headers.length ? h("div", {class: "muted text-sm", text: "With the headers " + f.headers.map(showHidden).join(", ")}) : null];
+        }
+        return [badges, file || h("p", {text: "It asks you to choose a file for this flow."}),
+            f.addresses.length ? [h("div", {class: "md-title", text: "The flow uploads it to"}), h("ul", {class: "ask-list"}, f.addresses.map(a => h("li", {class: "mono", text: showHidden(a)})))] : null,
+            h("p", {class: "muted text-sm", text: "You are asked again before it goes to a server you haven't allowed."})];
+    }
+
     function buildAsk(ap) {
-        const isCall = ap.kind !== "flow" && ap.kind !== "import";
+        const isCall = ap.kind === "call";
+        const isFile = ap.kind === "file" || ap.kind === "upload";
         const wants = askWants(ap);
         const envName = ap.environment ? showHidden(ap.environment) : "";
         const count = h("span", {class: "muted text-sm"});
@@ -11358,7 +11773,12 @@ window.initGRPCForm = function(cfg) {
         const values = h("input", {type: "checkbox", class: "switch", checked: !!ap.showValues, "aria-label": "Let the assistant see the values"});
         const deny = h("button", {type: "button", class: "btn btn-outline btn-sm"}, "Deny");
         const always = h("button", {type: "button", class: "btn btn-outline btn-sm"}, envName ? "Always allow in " + envName : "Always allow with no environment");
-        const once = h("button", {type: "button", class: "btn btn-primary btn-sm"}, ap.kind === "import" ? "Allow" : "Allow once");
+        const once = h("button", {type: "button", class: "btn btn-primary btn-sm"}, ap.kind === "import" || ap.kind === "file" ? "Allow" : "Allow once");
+        // a file of the user instead of the one the assistant wants
+        const pick = h("input", {type: "file", class: "sr-only", tabindex: "-1", "aria-hidden": "true"});
+        const other = h("button", {type: "button", class: "btn btn-sm " + (ap.file && !ap.file.path ? "btn-primary" : "btn-outline")}, icon("upload", 14),
+            ap.file && !ap.file.path ? "Choose a file…" : "Choose another file…");
+        other.addEventListener("click", () => pick.click());
         const uses = ap.newUses || [];
         const creds = ap.credentialFields || [];
         const headers = (ap.headers || []).map(m => {
@@ -11393,8 +11813,11 @@ window.initGRPCForm = function(cfg) {
             h("div", {class: "ask-head"}, icon("bot", 16),
                 h("span", {class: "ask-title"}, (ap.client ? "“" + showHidden(ap.client) + "”" : "An assistant") + " wants to " + (isCall ? "call" : wants.what)),
                 count, h("div", {class: "gu-spacer"}), left),
-            h("div", {class: "ask-body"}, isCall ? callBody() : ap.kind === "flow" ? askFlowBody(ap) : askImportBody(ap)),
-            ap.kind === "import" ? h("div", {class: "ask-foot"}, error, h("div", {class: "ask-actions"}, deny, h("div", {class: "gu-spacer"}), once))
+            h("div", {class: "ask-body"}, isCall ? callBody() : ap.kind === "flow" ? askFlowBody(ap) : isFile ? askFileBody(ap) : askImportBody(ap)),
+            ap.kind === "file" ? h("div", {class: "ask-foot"}, error, h("div", {class: "ask-actions"}, deny, h("div", {class: "gu-spacer"}), pick, other, ap.file.path ? once : null))
+            : ap.kind === "upload" ? h("div", {class: "ask-foot"}, error, h("div", {class: "ask-actions"}, deny, h("div", {class: "gu-spacer"}), always, once),
+                h("p", {class: "dlg-hint", text: "Always covers all uploads to this server " + (envName ? "in " + envName : "with no environment") + ", from any flow."}))
+            : ap.kind === "import" ? h("div", {class: "ask-foot"}, error, h("div", {class: "ask-actions"}, deny, h("div", {class: "gu-spacer"}), once))
             : h("div", {class: "ask-foot"},
                 h("label", {class: "dlg-switch"}, values, h("span", null,
                     h("span", {class: "dlg-label", text: "Let the assistant see the values"}),
@@ -11410,8 +11833,8 @@ window.initGRPCForm = function(cfg) {
             el.setAttribute("popover", "manual");
         }
         const card = {el: el, id: ap.id, count: count, left: left, expires: Date.parse(ap.expiresAt), shownAt: performance.now(), busy: false};
-        const buttons = [deny, always, once];
-        const answer = async decision => {
+        const buttons = [deny, always, once, other];
+        const answer = async (decision, file) => {
             if (card.busy || ask !== card || performance.now() - card.shownAt < ASK_DELAY_MS) {
                 return;
             }
@@ -11422,7 +11845,12 @@ window.initGRPCForm = function(cfg) {
             });
             answered.add(ap.id);
             try {
-                await api(assistantURI + "/approvals/" + encodeURIComponent(ap.id), {method: "POST", body: {decision: decision, showValues: values.checked}});
+                const url = assistantURI + "/approvals/" + encodeURIComponent(ap.id);
+                if (file) {
+                    await giveFile(url + "/file", file);
+                } else {
+                    await api(url, {method: "POST", body: {decision: decision, showValues: values.checked}});
+                }
                 settled.add(ap.id);
                 dropWaiting(ap.id);
             } catch (e) {
@@ -11438,10 +11866,31 @@ window.initGRPCForm = function(cfg) {
                 b.disabled = false;
             });
         };
+        pick.addEventListener("change", () => {
+            if (pick.files && pick.files[0]) {
+                answer("once", pick.files[0]);
+            }
+            pick.value = "";
+        });
         deny.addEventListener("click", () => answer("deny"));
         always.addEventListener("click", () => answer("always"));
         once.addEventListener("click", () => answer("once"));
         return card;
+    }
+
+    async function giveFile(url, file) {
+        let resp;
+        try {
+            resp = await fetch(url, {method: "POST", body: file, credentials: "same-origin",
+                headers: Object.assign(requestHeaders(url, "POST", false), {"X-File-Name": encodeURIComponent(file.name)})});
+        } catch (e) {
+            throw new Error("Couldn't send the file to grpcui.");
+        }
+        if (!resp.ok) {
+            const err = new Error((await resp.text()).trim() || "HTTP " + resp.status);
+            err.status = resp.status;
+            throw err;
+        }
     }
 
     const askStatus = h("div", {class: "sr-only", role: "status", "aria-live": "polite"});
@@ -11555,6 +12004,7 @@ window.initGRPCForm = function(cfg) {
         };
         const permRow = p => {
             const isFlow = p.service.startsWith("flow:");
+            const isUpload = p.service === "upload:";
             // a flow's uses are its hash and what is in the definition
             const uses = isFlow ? [] : p.uses || [];
             const values = h("input", {type: "checkbox", class: "switch", checked: p.showValues, "aria-label": "Let the assistant see the values of " + p.method});
@@ -11563,10 +12013,11 @@ window.initGRPCForm = function(cfg) {
             remove.addEventListener("click", () => changePerm(p, {method: "DELETE"}));
             return h("div", {class: "as-perm"},
                 h("div", {class: "as-perm-main"},
-                    h("div", {class: "mono as-perm-method", text: isFlow ? showHidden(p.method) : p.service + "/" + p.method}),
+                    h("div", {class: "mono as-perm-method", text: isFlow || isUpload ? showHidden(p.method) : p.service + "/" + p.method}),
+                    isUpload ? h("div", {class: "muted text-sm", text: "Uploads of files to this server"}) : null,
                     isFlow ? h("div", {class: "muted text-sm", text: (p.service === "flow:passkey" ? "Passkey flow" : "Flow") + ", until it changes"}) : null,
                     uses.map(u => h("div", {class: "muted text-sm"}, useText(u)))),
-                h("label", {class: "as-perm-values text-sm", "data-tooltip": "Let the assistant see the values in answers, and in history"}, "Values", values),
+                isUpload ? null : h("label", {class: "as-perm-values text-sm", "data-tooltip": "Let the assistant see the values in answers, and in history"}, "Values", values),
                 remove);
         };
         const render = () => {

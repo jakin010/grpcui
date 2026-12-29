@@ -28,6 +28,8 @@ type MCPHost struct {
 	Reload          func(ctx context.Context) error
 	DefaultMetadata []string
 	InvokeOptions   grpcui.InvokeOptions
+	// UploadHosts are those that flows may upload files to; see WithUploads.
+	UploadHosts []string
 }
 
 // MCPServer lets AI assistants call methods. The mcpserver package has one.

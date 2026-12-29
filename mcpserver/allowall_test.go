@@ -91,7 +91,7 @@ func TestAllowAllBadRequest(t *testing.T) {
 func TestAllowAllAndPermissions(t *testing.T) {
 	e := newEnv(t, Options{AllowAll: true})
 	a := newApprovals(e.store, "target", newEvents(), Options{AllowAll: true})
-	if g, err := a.ask(context.Background(), &preparedCall{permission: &storage.Permission{}}); err != nil || g != (grant{approvedAll, true}) {
+	if g, err := a.ask(context.Background(), &preparedCall{permission: &storage.Permission{}}); err != nil || g != (grant{how: approvedAll, showValues: true}) {
 		t.Errorf("%+v %v", g, err)
 	}
 	item, _ := json.Marshal(vr{"service": "t.S", "method": "Get", "server": "target", "startTime": "2026-01-01T00:00:00.000Z",

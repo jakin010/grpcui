@@ -1,4 +1,38 @@
-{"scenarios": [
+{"addresses": ["no address?", "see https://a.b/c?x=1&X-Amz-Signature=abc now", "https://a.b/c?x=1", "https://a.b/c?sig={{sig}}&x=2", "HTTPS://a.b/c?Sig=z#frag",
+  "<Error>http://a:9/b?a=1&amp;token=q</Error>", "https://a.b/c?design=1&monkey=2", "https://a.b/?key=1 https://c.d/?api_key=2", "https://a.b/c?token=", "\"https://a.b/c?credential=%7B\",", "ftp://a/b?token=1",
+  "{\"url\":\"https://b/k?X=1\\u0026X-Amz-Signature=q\\u003cb\"}", "{{base}}/x?sig=abc", "{{base}}&token=abc", "{{base}}/x?sig={{s}}", "{{u}}",
+  "https://b/o'brien.jpg?name=o'b&X-Amz-Signature=q", "{\"u\":\"https:\\/\\/b\\/k?X-Amz-Signature=q\\/w\"}", "{\"u\":\"https://b/k?X-Amz-Date\\u003d1\\u0026X-Amz-Signature\\u003Dq\"}", "https://b/k?a\\u003d1"],
+ "scenarios": [
+ {"name": "chooses and uploads a file", "vars": [{"name": "host", "value": "http://x", "enabled": true}],
+  "answers": [{"name": "a.mp4", "size": 12, "type": "video/mp4"}],
+  "uploads": [{"code": "403", "error": "The storage answered 403 Forbidden."}, {"code": "200", "message": {"status": 200, "body": {"key": "k1"}}, "headers": [{"name": "Etag", "value": "\"e1\""}]}],
+  "flow": {"steps": [
+    {"id": "f", "type": "file", "label": "Video for {{host}}", "extract": [{"var": "fileName", "path": "name"}, {"var": "fileSize", "path": "size", "saveTo": "env"}, {"var": "sum", "path": "sha256_base64"}]},
+    {"id": "start", "type": "rpc", "service": "t.S", "method": "Begin", "request": {"data": {"id": "{{fileName}}", "note": "{{fileSize}} {{sum}}"}},
+     "extract": [{"var": "url", "path": "text"}, {"var": "hs", "path": "items"}]},
+    {"type": "upload", "file": "f", "url": "{{url}}", "headersFrom": "hs", "headers": [{"name": "x-size", "value": "{{fileSize}}"}, {"name": "x-off", "value": "1", "enabled": false}],
+     "extract": [{"var": "etag", "from": "header", "path": "ETag"}, {"var": "key", "path": "body.key"}, {"var": "status", "path": "status"}],
+     "branches": [{"when": {"code": "403"}, "then": {"goto": "start"}}]},
+    {"type": "rpc", "service": "t.S", "method": "Finish", "request": {"data": {"id": "{{etag}}", "note": "{{key}} {{status}}"}}}]},
+  "replies": {"t.S.Begin": [{"message": {"text": "http://x/up", "items": [{"name": "n"}]}}]}},
+
+ {"name": "marks parts of addresses secret", "answers": [{"name": "a", "size": 1, "type": "text/plain"}], "uploads": [{"code": "200", "message": {"status": 200}}],
+  "flow": {"generate": [{"var": "gen", "value": "1", "saveTo": "env"}], "steps": [
+    {"id": "f", "type": "file", "extract": [{"var": "other", "path": "name", "saveTo": "env"}]},
+    {"type": "rpc", "service": "t.S", "method": "Begin", "request": {"data": {"id": "a"}},
+     "extract": [{"var": "where", "path": "text", "saveTo": "env"}, {"var": "query", "path": "id", "saveTo": "env"}, {"var": "host", "path": "note", "saveTo": "env"}]},
+    {"type": "upload", "file": "f", "url": "http://{{host}}{{where}}&{{other}}?{{query}}&g={{gen}}"}]},
+  "replies": {"t.S.Begin": [{"message": {"text": "/up?sig=1", "id": "abc", "note": "x"}}]}},
+
+ {"name": "shows no address when it uploads", "credential": {"id": "aWQ", "response": {"clientDataJSON": "_-8", "transports": ["internal"], "publicKeyAlgorithm": -7}}, "passkeyFlows": [{"id": 3, "name": "add", "kind": "register", "flow": {"origin": "https://a.example:8443", "begin": {"service": "t.S", "method": "Begin", "request": {"data": {"id": "{{who}}"}}}, "finish": {"service": "t.S", "method": "Finish", "request": {"data": {"note": "{{where}}"}}}, "map": {"challenge": {"from": "response", "path": "raw"}, "user.id": {"from": "response", "path": "text", "enc": "text"}, "user.name": {"from": "value", "value": "Ann"}, "excludeCredentials": {"from": "response", "path": "tags"}}, "result": {"raw": {"from": "credential", "key": "response.clientDataJSON"}, "id": {"from": "credential", "key": "id"}, "tags": {"from": "credential", "key": "response.clientDataJSON"}, "child.note": {"from": "response", "path": "text"}, "json": {"from": "credential", "key": "$json"}, "n": {"from": "credential", "key": "response.publicKeyAlgorithm"}}}}], "vars": [{"name": "who", "value": "me", "enabled": true}, {"name": "where", "value": "https://b/o'b?st=SIGSIG", "enabled": true}], "flow": {"steps": [{"id": "f", "type": "file"}, {"type": "passkey", "passkeyFlowId": 3, "extract": [{"var": "t", "path": "text"}]}, {"type": "upload", "file": "f", "url": "{{where}}"}, {"type": "rpc", "service": "t.S", "method": "Begin", "request": {"data": {"id": "{{t}}"}}, "onError": "continue"}, {"type": "passkey", "passkeyFlowId": 3}]}, "replies": {"t.S.Begin": [{"message": {"raw": "AAEC/w==", "text": "u1", "tags": ["aGk=", "not base64!"]}}, {"error": {"code": 5, "name": "NotFound", "message": "nothing at https://b/o'b?st=SIGSIG"}}, {"message": {"raw": "AAEC/w==", "text": "u1", "tags": ["aGk=", "not base64!"]}}], "t.S.Finish": [{"message": {"text": "https://b/o'b?st=SIGSIG"}}, {"error": {"code": 5, "name": "NotFound", "message": "nothing at https://b/o'b?st=SIGSIG"}}]}, "answers": [{"name": "a", "size": 1, "type": "text/plain"}], "uploads": [{"code": "200", "message": {"status": 200, "body": "https://b/o'b?st=SIGSIG"}}]},
+
+ {"name": "uploads nothing without an address", "answers": [{"name": "a", "size": 0, "type": "text/plain"}], "flow": {"steps": [
+    {"id": "f", "type": "file"}, {"type": "upload", "file": "f", "method": "POST", "url": "http://x/{{nope}}?{{also}}"}]}},
+
+ {"name": "no file yet", "flow": {"steps": [{"type": "upload", "file": "f", "url": "http://x/"}, {"id": "f", "type": "file"}]}},
+
+ {"name": "stopped at the file", "flow": {"steps": [{"id": "f", "type": "file"}, {"type": "upload", "file": "f", "url": "http://x/"}]}},
+
  {"name": "values, headers and trailers", "vars": [{"name": "host", "value": "h1", "enabled": true}],
   "scopes": {"global": [{"name": "x-global", "value": "{{host}}", "enabled": true}]},
   "flow": {"generate": [{"var": "user", "value": "u-{{host}}"}, {"var": "mail", "value": "{{user}}@x", "saveTo": "env"}],

@@ -3140,6 +3140,31 @@
     background: hsl(var(--muted) / 0.4);
 }
 
+.grpcui .flow-upload-bar {
+    width: 100%;
+    accent-color: hsl(var(--primary));
+}
+
+.grpcui .flow-upload-target,
+.grpcui .ask-path {
+    overflow-wrap: anywhere;
+}
+
+.grpcui .flow-input input[type="file"] {
+    height: auto;
+    padding: 4px;
+}
+
+.grpcui .flow-upload-to > select {
+    min-width: 76px;
+}
+
+.grpcui .flow-upload-to {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 6px;
+}
+
 .grpcui .flow-input-list {
     display: flex;
     flex-direction: column;

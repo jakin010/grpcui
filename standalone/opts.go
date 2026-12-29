@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/jhump/protoreflect/desc"
+
+	"github.com/fullstorydev/grpcui/internal/upload"
 )
 
 // WebFormContainerTemplateData is the param type for templates that embed the webform HTML.
@@ -266,6 +268,25 @@ func WithMCP(s MCPServer) HandlerOption {
 	})
 }
 
+// WithUploads lets flows upload files to HTTP servers, such as storage with
+// presigned addresses. The handler sends them, not the browser, so whoever can
+// open the web UI can reach these hosts through it. Without this option, flows
+// can't upload.
+//
+// Each host is a "name", a "name:port", "*.example.com" for all names below
+// example.com, or "*" for any host. The user is asked before a file is sent to
+// a host that is only allowed by "*". Handler panics if one isn't valid.
+func WithUploads(hosts ...string) HandlerOption {
+	return optFunc(func(opts *handlerOptions) {
+		for _, h := range hosts {
+			if err := upload.CheckHost(h); err != nil {
+				panic("standalone: WithUploads: " + h + ": " + err.Error())
+			}
+		}
+		opts.uploadHosts = hosts
+	})
+}
+
 func WithGRPCOptions(options []string) HandlerOption {
 	return optFunc(func(opts *handlerOptions) {
 		opts.gRPCurlOptions = options
@@ -340,6 +361,7 @@ type handlerOptions struct {
 	storage             http.Handler
 	serverID            string
 	mcp                 MCPServer
+	uploadHosts         []string
 	reloadSchema        SchemaLoader
 	polling             *pollingOptions
 }

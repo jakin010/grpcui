@@ -42,7 +42,8 @@ type tools struct {
 	}
 	redact   *redactor
 	requests *requests
-	allowAll bool // Options.AllowAll
+	allowAll bool    // Options.AllowAll
+	files    *folder // Options.FilesDir, or nil
 }
 
 func (a *approvals) isPaused() bool {
@@ -273,7 +274,7 @@ func (t *tools) invokeMethod(ctx context.Context, req *mcp.CallToolRequest, args
 	} else if err != nil {
 		return nil, err
 	}
-	stop := reportProgress(ctx, req, waitingForUser)
+	stop := reportProgress(ctx, req, says(waitingForUser))
 	g, err := t.approve.ask(ctx, call)
 	stop()
 	if err != nil {
@@ -295,9 +296,11 @@ func (t *tools) invokeMethod(ctx context.Context, req *mcp.CallToolRequest, args
 
 const waitingForUser = "Waiting for the user to allow this in grpcui"
 
+func says(what string) func() string { return func() string { return what } }
+
 // reportProgress tells the client, if it wants to know, that the call is
 // waiting, so that it doesn't give up.
-func reportProgress(ctx context.Context, req *mcp.CallToolRequest, message string) (stop func()) {
+func reportProgress(ctx context.Context, req *mcp.CallToolRequest, message func() string) (stop func()) {
 	token := req.Params.GetProgressToken()
 	if token == nil {
 		return func() {}
@@ -314,7 +317,7 @@ func reportProgress(ctx context.Context, req *mcp.CallToolRequest, message strin
 				return
 			case <-tick.C:
 				_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
-					ProgressToken: token, Progress: float64(n), Message: message,
+					ProgressToken: token, Progress: float64(n), Message: message(),
 				})
 			}
 		}
