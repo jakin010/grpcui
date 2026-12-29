@@ -33,6 +33,9 @@ var ErrDuplicateKey = errors.New("an object has the same key twice")
 type Var struct {
 	Value  string
 	Secret bool
+	// Own variables have text that the assistant chose. Comparing that with
+	// secrets where it can see the result would let it check guesses.
+	Own bool
 }
 
 // Vars are the variables in effect, by name.

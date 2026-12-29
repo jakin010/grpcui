@@ -212,6 +212,8 @@ type snapshot struct {
 	// own are the headers of the assistant's environment and of the flow run.
 	own []reqvars.Row
 	run reqvars.Vars // of the flow run
+	// headers are all of the user, also of the command line.
+	headers []reqvars.Row
 }
 
 // chain returns the headers that a method inherits; see reqvars.Chain.
@@ -269,15 +271,27 @@ func (p *preparer) newSnapshot(cc *storage.CallContext) *snapshot {
 		s.defaults = append(s.defaults, reqvars.Row{Name: name, Value: value, Enabled: true})
 		inHeader(name, value)
 	}
+	s.headers = slices.Clone(s.defaults)
+	for _, h := range slices.Concat(p.host.InvokeOptions.ExtraMetadata, p.opts.SecretHeaders) {
+		name, value := reqvars.ParseHeader(h)
+		s.headers = append(s.headers, reqvars.Row{Name: name, Value: value})
+	}
 	for key, rows := range cc.Scopes {
 		for _, r := range rows {
 			s.scopes[key] = append(s.scopes[key], reqvars.Row(r))
+			s.headers = append(s.headers, reqvars.Row(r))
 			inHeader(r.Name, r.Value)
 		}
 	}
 	for _, env := range cc.Environments {
 		for _, r := range env.Headers {
-			inHeader(r.Name, r.Value)
+			// a flow can have put a variable of the user in it, which isn't a
+			// secret because of that
+			for _, n := range reqvars.Names(r.Value) {
+				if sensitive(r.Name) && slices.ContainsFunc(env.Vars, func(v storage.Variable) bool { return v.Name == n }) {
+					s.secret[n] = true
+				}
+			}
 			if cc.Environment != nil && env.ID == cc.Environment.ID {
 				s.own = append(s.own, reqvars.Row(r))
 			}
@@ -290,14 +304,10 @@ func (p *preparer) newSnapshot(cc *storage.CallContext) *snapshot {
 			}
 		}
 	}
-	credentials := maps.Clone(s.secret) // by their names or use
 	for _, env := range cc.Environments {
 		for _, v := range env.Vars {
 			if v.Secret {
 				s.secret[v.Name] = true
-				if env.Source != storage.SourceAssistant {
-					credentials[v.Name] = true
-				}
 			}
 		}
 	}
@@ -311,12 +321,8 @@ func (p *preparer) newSnapshot(cc *storage.CallContext) *snapshot {
 		for _, v := range env.Vars {
 			switch label := "{{" + v.Name + "}}"; {
 			case !s.secret[v.Name]:
-			case env.Source == storage.SourceAssistant && !credentials[v.Name]:
-				// it may only be secret because values were hidden
-				p.redact.addAnswer(v.Value, label)
 			case env.Source == storage.SourceAssistant:
-				p.redact.addAnswer(v.Value, label) // its keys too
-				p.redact.addSecret(v.Value, label)
+				p.redact.addAnswer(v.Value, label)
 			default:
 				p.redact.addSecret(v.Value, label)
 			}
@@ -341,6 +347,11 @@ func (s *snapshot) vars() reqvars.Vars {
 	vars := reqvars.Merge(named(s.Globals))
 	if s.Environment != nil {
 		vars = reqvars.Merge(named(s.Globals), named(*s.Environment))
+	}
+	for n := range s.ownVars() {
+		v := vars[n]
+		v.Own = true
+		vars[n] = v
 	}
 	maps.Copy(vars, s.run)
 	return vars
@@ -370,10 +381,16 @@ type useFinder struct {
 	vars    reqvars.Vars
 	own     map[string]variableView
 	carries map[string][]string // names of own variables -> secrets in them
+
+	// settled are variables that the flow has certainly set before the call at
+	// hand, so that those in own don't matter. generated ones have the uses of
+	// the names in their values.
+	settled   map[string]bool
+	generated map[string][]string
 }
 
 func (s *snapshot) finder() *useFinder {
-	f := &useFinder{vars: s.vars(), own: s.ownVars(), carries: map[string][]string{}}
+	f := &useFinder{vars: s.vars(), own: s.ownVars(), carries: map[string][]string{}, generated: map[string][]string{}}
 	if len(f.own) == 0 {
 		return f
 	}
@@ -390,6 +407,13 @@ func (s *snapshot) finder() *useFinder {
 				users[v.Name].addSecret(v.Value, "\x00")
 			}
 		}
+	}
+	for _, h := range s.headers {
+		key := "[" + reqvars.HeaderKey(h.Name) + "]" // no variable has such a name
+		if users[key] == nil {
+			users[key] = newPlainRedactor()
+		}
+		addSensitiveHeader(users[key], h.Name, h.Value)
 	}
 	for name, v := range f.own {
 		texts := append(append([]string{v.Value}, jsonLeaves(v.Value)...), objectKeys([]byte(v.Value))...)
@@ -431,7 +455,9 @@ func (f *useFinder) names(texts ...string) []string {
 	var uses []string
 	for _, t := range texts {
 		for _, n := range reqvars.Names(t) {
-			if v, ok := f.own[n]; ok {
+			if g, ok := f.generated[n]; ok {
+				uses = append(uses, g...)
+			} else if v, ok := f.own[n]; ok && !f.settled[n] {
 				uses = append(uses, "own-name:"+n+"="+v.Value)
 			}
 		}
@@ -569,8 +595,9 @@ func (p *preparer) build(s *snapshot, call *preparedCall, args invokeArgs) error
 	}
 
 	var uses, missing []string
-	filledIn := false // whether an error could show a variable's value
-	secret := false   // whether a secret was filled in
+	known := map[string]bool{} // places the assistant knows of
+	filledIn := false          // whether an error could show a variable's value
+	secret := false            // whether a secret was filled in
 	addMissing := func(names []string) { missing = append(missing, names...) }
 	invalid := func(err error) error {
 		if secret {
@@ -606,6 +633,9 @@ func (p *preparer) build(s *snapshot, call *preparedCall, args invokeArgs) error
 			}
 		}
 		uses = append(uses, find.names(objectKeys(raw)...)...)
+		for _, u := range res.Secrets {
+			known[u.Name+"@"+u.Place] = true
+		}
 		sent = append(sent, res.Sent)
 		call.shown = append(call.shown, res.Shown)
 		call.template = append(call.template, raw)
@@ -701,8 +731,10 @@ func (p *preparer) build(s *snapshot, call *preparedCall, args invokeArgs) error
 	}
 	slices.Sort(uses)
 	call.uses = slices.Compact(uses)
-	if len(call.uses) > maxUses {
-		return toolErrorf("invalid_request", "The request uses secrets and headers in %d places. At most %d are allowed.", len(call.uses), maxUses)
+	// The others are there because a variable of the assistant has a secret in
+	// it. It must not learn that here.
+	if n := len(known) + len(args.Headers) + len(call.removed); n > maxUses {
+		return toolErrorf("invalid_request", "The request uses secrets and headers in %d places. At most %d are allowed.", n, maxUses)
 	}
 	var err error
 	call.inv, err = grpcui.NewInvocation(md, sent, sentHeaders, p.host.InvokeOptions)
@@ -772,7 +804,7 @@ func (p *preparer) hideHeader(name, template, sent string, hasSecret bool) {
 	label := "[hidden: " + name + "]"
 	if strings.HasSuffix(name, "-bin") {
 		for _, v := range grpcurl.MetadataFromHeaders([]string{name + ": " + sent})[name] {
-			p.redact.addSecret(v, label)
+			p.redact.addAnswer(v, label)
 		}
 	}
 	if !sensitive(name) {
@@ -781,7 +813,7 @@ func (p *preparer) hideHeader(name, template, sent string, hasSecret bool) {
 	addSensitiveHeader(p.redact, name, template)
 	if _, rest := authScheme(name, template); !hasSecret || !isOneVariable(rest) {
 		_, rest := authScheme(name, sent)
-		p.redact.addSecret(rest, label)
+		p.redact.addAnswer(rest, label)
 	}
 }
 

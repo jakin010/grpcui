@@ -34,6 +34,26 @@ func findField(md *desc.MessageDescriptor, key string) *desc.FieldDescriptor {
 	return md.FindFieldByName(key)
 }
 
+// inOneof reports whether a field on the path is in a oneof.
+func inOneof(md *desc.MessageDescriptor, path string) bool {
+	for _, key := range strings.Split(strings.TrimSpace(path), ".") {
+		if md == nil {
+			return false
+		}
+		fd := findField(md, key)
+		if fd == nil {
+			continue // such as an index
+		}
+		if fd.GetOneOf() != nil {
+			return true
+		}
+		if md = fd.GetMessageType(); fd.IsMap() {
+			md = fd.GetMapValueType().GetMessageType()
+		}
+	}
+	return false
+}
+
 // hasField reports whether a message that the methods use, or one in it, has a
 // field with this name.
 func hasField(methods []*desc.MethodDescriptor, name string) bool {

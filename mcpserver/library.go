@@ -33,7 +33,7 @@ func (t *tools) registerLibraryTools(s *mcp.Server) {
 		InputSchema: json.RawMessage(`{"type":"object","additionalProperties":false,"required":["data"],"properties":{
 			"data":{"type":"object","description":"{\"grpcui\":1,\"passkeyFlows\":[{\"name\",\"kind\",\"flow\"}],\"rpcFlows\":[{\"name\",\"flow\":{\"generate\":[],\"steps\":[]}}]}. Steps name their passkey flow in passkeyFlow."},
 			"replace":{"type":"boolean","description":"Replace a flow that has the same name. Otherwise the new one gets a name like \"Name (2)\"."},
-			"check_only":{"type":"boolean","description":"Only say what would happen."}}}`),
+			"check_only":{"type":"boolean","description":"Only say what would happen. The status exists means that there is one with this name, and that you can't be told whether it is the same because it has a hidden credential."}}}`),
 	}, t.importFlows)
 	addTool(t, s, &mcp.Tool{
 		Name:        "export_flows",
@@ -186,12 +186,19 @@ func (t *tools) importFlows(ctx context.Context, req *mcp.CallToolRequest, args 
 			}
 		}
 	}
+	exists, guarded, err := t.comparedFlows(ctx, plan)
+	if err != nil {
+		return nil, err
+	}
 	reply := func(imported bool) any {
 		list := []importedView{}
 		for i, f := range plan {
 			v := importedView{Type: f.Type, Name: f.Name, Status: f.Status, Error: f.Error}
 			if f.Stored != f.Name {
 				v.StoredName = f.Stored
+			}
+			if guarded && exists[i] && !imported && f.Status != storage.ImportInvalid {
+				v.Status, v.StoredName = "exists", ""
 			}
 			for _, m := range importedMethods(raws[i]) {
 				if _, err := t.prepare.findMethod(m); err != nil {
@@ -211,7 +218,7 @@ func (t *tools) importFlows(ctx context.Context, req *mcp.CallToolRequest, args 
 	}
 	p := &preparedImport{client: sessionClient(req.Session)}
 	for i, f := range plan {
-		if f.Status == storage.ImportSkipped {
+		if f.Status == storage.ImportSkipped && !guarded {
 			continue
 		}
 		before := f.Before
@@ -242,6 +249,35 @@ func (t *tools) importFlows(ctx context.Context, req *mcp.CallToolRequest, args 
 		return nil, err
 	}
 	return reply(true), nil
+}
+
+// comparedFlows reports which flows of an import can be the same as a stored
+// one, by name. If one of those has a credential in it that the assistant can't
+// see, the import is guarded: saying that a flow is the same before the user
+// has allowed the import would let the assistant check guesses.
+func (t *tools) comparedFlows(ctx context.Context, plan []storage.ImportedFlow) (exists []bool, guarded bool, _ error) {
+	if _, err := t.prepare.snapshot(ctx); err != nil { // for the redactor
+		return nil, false, err
+	}
+	all, unreadable, err := t.readFlows(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	exists = make([]bool, len(plan))
+	for i, p := range plan {
+		for _, f := range all {
+			if f.kind != p.Type || !mayBeNamed(p.Name, f.name) {
+				continue
+			}
+			exists[i] = true
+			_, hides, err := t.exportFlow(f, map[string]any{})
+			guarded = guarded || hides || err != nil
+		}
+		if slices.ContainsFunc(unreadable, func(n string) bool { return mayBeNamed(p.Name, n) }) {
+			exists[i], guarded = true, true
+		}
+	}
+	return exists, guarded, nil
 }
 
 // flowKeys are the names that the parts of a flow have.
@@ -353,6 +389,55 @@ type exportArgs struct {
 	Flows []string `json:"flows"`
 }
 
+// exportFlow puts a flow in item without the credentials in it, and reports
+// whether there were any.
+func (t *tools) exportFlow(f *flowDef, item map[string]any) (_ json.RawMessage, hides bool, _ error) {
+	var body any
+	dec := json.NewDecoder(strings.NewReader(string(f.raw)))
+	dec.UseNumber()
+	if err := dec.Decode(&body); err != nil {
+		return nil, false, err
+	}
+	m, _ := body.(map[string]any)
+	steps, _ := m["steps"].([]any)
+	for i, st := range steps {
+		if st, _ := st.(map[string]any); st != nil && st["type"] == "passkey" {
+			if p := f.rpc.Steps[i].PasskeyFlow(f.passkeys); p != nil {
+				delete(st, "passkeyFlowId")
+				st["passkeyFlow"] = p.Name
+			}
+		}
+	}
+	item["name"], item["flow"] = f.name, m
+	before, err := marshal(item)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, st := range steps {
+		if st, _ := st.(map[string]any); st != nil {
+			t.hideHeaders(st)
+		}
+	}
+	for _, k := range []string{"begin", "finish"} {
+		if c, ok := m[k].(map[string]any); ok {
+			t.hideHeaders(c)
+		}
+	}
+	hideFlowLiterals(m)
+	b, err := marshal(item)
+	if err != nil {
+		return nil, false, err
+	}
+	clean := t.redact.library.JSON(b)
+	return clean, string(clean) != string(before), nil
+}
+
+// mayBeNamed reports whether an import of name can be compared with the stored
+// item: it has that name, or the same with a number.
+func mayBeNamed(name, stored string) bool {
+	return stored == name || strings.HasPrefix(stored, name+" (") && strings.HasSuffix(stored, ")")
+}
+
 func (t *tools) exportFlows(ctx context.Context, _ *mcp.CallToolRequest, args exportArgs) (any, error) {
 	if _, err := t.prepare.snapshot(ctx); err != nil { // for the redactor
 		return nil, err
@@ -371,52 +456,14 @@ func (t *tools) exportFlows(ctx context.Context, _ *mcp.CallToolRequest, args ex
 	rpcs, pks := []any{}, []any{}
 	size := 0
 	add := func(list *[]any, f *flowDef, item map[string]any) error {
-		var body any
-		dec := json.NewDecoder(strings.NewReader(string(f.raw)))
-		dec.UseNumber()
-		if err := dec.Decode(&body); err != nil {
-			return err
-		}
-		m, _ := body.(map[string]any)
-		steps, _ := m["steps"].([]any)
-		for i, st := range steps {
-			st, _ := st.(map[string]any)
-			if st == nil {
-				continue
-			}
-			if st["type"] == "passkey" {
-				if p := f.rpc.Steps[i].PasskeyFlow(f.passkeys); p != nil {
-					delete(st, "passkeyFlowId")
-					st["passkeyFlow"] = p.Name
-				}
-			}
-			t.hideHeaders(st, f.name, &hidden)
-		}
-		for _, k := range []string{"begin", "finish"} {
-			if c, ok := m[k].(map[string]any); ok {
-				t.hideHeaders(c, f.name, &hidden)
-			}
-		}
-		before, err := marshal(m)
+		clean, hides, err := t.exportFlow(f, item)
 		if err != nil {
 			return err
 		}
-		hideFlowLiterals(m)
-		if after, err := marshal(m); err != nil {
-			return err
-		} else if string(after) != string(before) && !slices.Contains(hidden, f.name) {
-			hidden = append(hidden, f.name)
-		}
-		item["name"], item["flow"] = f.name, m
-		b, err := marshal(item)
-		if err != nil {
-			return err
-		}
-		if size += len(b); size > maxResponseBytes {
+		if size += len(clean); size > maxResponseBytes {
 			return toolErrorf("too_large", "The flows are larger than %d KB together. Ask for fewer of them by name.", maxResponseBytes/1000)
 		}
-		clean := t.redact.library.JSON(b)
-		if string(clean) != string(b) && !slices.Contains(hidden, f.name) {
+		if hides && !slices.Contains(hidden, f.name) {
 			hidden = append(hidden, f.name)
 		}
 		*list = append(*list, clean)
@@ -457,7 +504,7 @@ func (t *tools) exportFlows(ctx context.Context, _ *mcp.CallToolRequest, args ex
 }
 
 // hideHeaders replaces the values of a call's headers that hold a credential.
-func (t *tools) hideHeaders(call map[string]any, flow string, hidden *[]string) {
+func (t *tools) hideHeaders(call map[string]any) {
 	req, _ := call["request"].(map[string]any)
 	list, _ := req["metadata"].([]any)
 	for _, h := range list {
@@ -466,9 +513,6 @@ func (t *tools) hideHeaders(call map[string]any, flow string, hidden *[]string) 
 		value, _ := h["value"].(string)
 		if t.hidesHeader(name, value) {
 			h["value"] = hiddenLabel
-			if !slices.Contains(*hidden, flow) {
-				*hidden = append(*hidden, flow)
-			}
 		}
 	}
 }
@@ -710,7 +754,12 @@ func (t *tools) saveRequest(ctx context.Context, req *mcp.CallToolRequest, args 
 		return nil, err
 	}
 	if status == storage.ImportSkipped {
-		return reply(stored, status), nil
+		// see comparedFlows
+		if guarded, err := t.hidesInSaved(ctx, name, service, method); err != nil {
+			return nil, err
+		} else if !guarded {
+			return reply(stored, status), nil
+		}
 	}
 	p := &preparedImport{client: sessionClient(req.Session), items: []importView{{Type: "saved", Name: name,
 		StoredName: stored, Status: status, Methods: []string{service + "/" + method}, Definition: indent(raw)}}}
@@ -725,6 +774,58 @@ func (t *tools) saveRequest(ctx context.Context, req *mcp.CallToolRequest, args 
 		return nil, err
 	}
 	return reply(stored, status), nil
+}
+
+// hidesInSaved reports whether a saved request that one with this name is
+// compared with has a credential in it that the assistant can't see.
+func (t *tools) hidesInSaved(ctx context.Context, name, service, method string) (bool, error) {
+	if _, err := t.prepare.snapshot(ctx); err != nil { // for the redactor
+		return false, err
+	}
+	items, err := t.library.SavedRequests(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, it := range items {
+		if it.Service != service || it.Method != method || !mayBeNamed(name, it.Name) {
+			continue
+		}
+		var r struct {
+			Metadata []grpcui.Header `json:"metadata"`
+			Data     json.RawMessage `json:"data"`
+		}
+		if json.Unmarshal(it.Request, &r) != nil {
+			return true, nil
+		}
+		if len(r.Data) == 0 {
+			r.Data = json.RawMessage("null")
+		}
+		v, err := decodeNumbers(r.Data)
+		if err != nil {
+			return true, nil
+		}
+		before, err := marshal(v)
+		if err != nil {
+			return false, err
+		}
+		if string(t.redact.library.JSON(hideFieldsJSON(r.Data))) != string(before) ||
+			slices.ContainsFunc(r.Metadata, func(h grpcui.Header) bool {
+				return t.hidesHeader(h.Name, h.Value) || t.redact.library.String(h.Name+": "+h.Value) != h.Name+": "+h.Value
+			}) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func decodeNumbers(raw json.RawMessage) (v any, err error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	err = dec.Decode(&v)
+	return v, err
 }
 
 func (t *tools) reloadSchema(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (any, error) {

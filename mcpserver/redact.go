@@ -37,9 +37,9 @@ type redactor struct {
 	patterns []secretPattern
 	short    []secretPattern // looked for in what encoded text decodes to
 	seen     map[string]bool // text of patterns
-	// library is for the user's flows and saved requests. It doesn't know
-	// values that are only hidden because they come from an answer: those can
-	// be anything, such as 1, and hiding them would garble the rest.
+	// library knows the user's secrets and nothing else. They are replaced
+	// first, so that what the assistant chose, which the rest of the redactor
+	// may know, can't show anything about them.
 	library *redactor
 	// isField reports whether the schema has a field with this name. Other
 	// object keys of a hidden value are data, such as those of a map.
@@ -68,13 +68,27 @@ func newPlainRedactor() *redactor {
 // put in a request.
 func (r *redactor) addSecret(value, label string) {
 	if r.library != nil {
-		r.library.addSecret(value, label)
+		r = r.library
 	}
 	r.learn(value, label)
 }
 
-// addAnswer is addSecret for a value that isn't known to be a credential, but
-// that the user didn't let the assistant see. library doesn't get it.
+// addResponse is addAnswer for a value that a server just sent. It may have a
+// secret of the user in it, which is replaced first.
+func (r *redactor) addResponse(value, label string) {
+	r.addAnswer(value, label)
+	clean := r.library.String(value)
+	if t := strings.TrimSpace(value); t != "" && (t[0] == '{' || t[0] == '[') && json.Valid([]byte(t)) {
+		clean = string(r.library.JSON([]byte(t)))
+	}
+	if clean != value {
+		r.learn(clean, label)
+	}
+}
+
+// addAnswer adds a value from the assistant's environment or run, which it may
+// have chosen itself. It must stay hidden, but isn't known to be a credential,
+// and could be anything, such as 1.
 func (r *redactor) addAnswer(value, label string) {
 	r.learn(value, label)
 	r.mu.RLock()
@@ -243,6 +257,9 @@ type span struct {
 
 // String returns s with the secrets in it replaced by their labels.
 func (r *redactor) String(s string) string {
+	if r.library != nil {
+		s = r.library.String(s)
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if l, ok := r.whole[s]; ok {
@@ -350,15 +367,24 @@ func isEncodedChar(c byte) bool {
 // keys and numbers replaced.
 func (r *redactor) JSON(raw json.RawMessage) json.RawMessage {
 	out, err := rewriteJSON(raw, false, r.String, func(n string) (string, bool) {
-		r.mu.RLock()
-		defer r.mu.RUnlock()
-		l, ok := r.whole[n]
-		return l, ok
+		if r.library != nil {
+			if l, ok := r.library.number(n); ok {
+				return l, true
+			}
+		}
+		return r.number(n)
 	})
 	if err != nil {
 		return json.RawMessage(`"[unreadable]"`)
 	}
 	return out
+}
+
+func (r *redactor) number(n string) (label string, ok bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	label, ok = r.whole[n]
+	return label, ok
 }
 
 func (r *redactor) messages(list []json.RawMessage) []json.RawMessage {

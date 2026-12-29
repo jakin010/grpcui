@@ -183,11 +183,8 @@ func (t *tools) saveValues(ctx context.Context, call *preparedCall, res *grpcui.
 			continue
 		}
 		secret, label := s.secretly() || !showValues, "{{"+s.Variable+"}}"
-		if !showValues {
-			t.redact.addAnswer(value, label)
-		}
-		if s.secretly() {
-			t.redact.addSecret(value, label)
+		if secret {
+			t.redact.addResponse(value, label)
 		}
 		// a secret that the server sent back
 		secret = secret || t.redact.library.String(value) != value

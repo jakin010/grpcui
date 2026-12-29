@@ -11254,15 +11254,18 @@ window.initGRPCForm = function(cfg) {
         const mono = t => h("code", {class: "mono", text: showHidden(t)});
         const [kind, rest] = [use.slice(0, use.indexOf(":")), use.slice(use.indexOf(":") + 1)];
         if (kind === "secret" || kind === "own-secret") {
-            const puts = kind === "secret" ? "Puts the secret " : "Puts its own secret ";
             const at = rest.indexOf("@");
+            const secret = rest.slice(0, at);
+            // "[name]" is what a header of the user holds
+            const puts = kind !== "secret" ? ["Puts its own secret ", strong(secret)]
+                : secret[0] === "[" ? ["Puts the value of your header ", strong(secret.slice(1, -1))] : ["Puts the secret ", strong(secret)];
             const place = rest.slice(at + 1);
             const where = place.slice(place.indexOf(":") + 1);
             if (place.startsWith("header:")) {
-                return where === "{name}" ? [puts, strong(rest.slice(0, at)), " in the name of a header"]
-                    : [puts, strong(rest.slice(0, at)), " in the header ", mono(where)];
+                return puts.concat(where === "{name}" ? [" in the name of a header"]
+                    : [" in the header ", mono(where)]);
             }
-            return [puts, strong(rest.slice(0, at))].concat(where ? [" in the field ", mono(where)] : [" in the message"]);
+            return puts.concat(where ? [" in the field ", mono(where)] : [" in the message"]);
         }
         if (kind === "own-name") {
             const at = rest.indexOf("=");
@@ -11322,6 +11325,7 @@ window.initGRPCForm = function(cfg) {
                 c.missing ? h("span", {class: "muted text-sm", text: " (not on this server)"}) : null,
                 c.uses.map(u => h("div", {class: "text-sm ask-use"}, useText(u)))])),
             f.uses.length ? list("Also", f.uses.map(useText)) : null,
+            f.passes ? h("p", {class: "muted text-sm", text: "Later calls can send what earlier answers have in them. The definition shows where."}) : null,
             askVariables(f.variables),
             f.asks.length ? list("Asks the assistant for", f.asks.map(showHidden)) : null,
             h("p", {class: "muted text-sm", text: !f.saves.length ? "Saves no variables."
@@ -11332,7 +11336,7 @@ window.initGRPCForm = function(cfg) {
     }
 
     function askImportBody(ap) {
-        const says = {added: "New", renamed: "New, under another name", replaced: "Replaces yours"};
+        const says = {added: "New", renamed: "New, under another name", replaced: "Replaces yours", skipped: "Already there"};
         return ap.import.map(x => h("div", {class: "ask-import"},
             h("div", {class: "ask-method", text: showHidden(x.storedName || x.name)}),
             h("div", {class: "ask-badges"},

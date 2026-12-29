@@ -255,7 +255,15 @@ sends back what it was sent, or by trying whether the server accepts a request. 
 grpcui page is open, it isn't told whether a request with a secret in it is valid, unless you
 use `-mcp-allow-all`.
 
+In a flow, a later call can send a value from an earlier answer. The card says so, but can't say
+whether the server will put a secret of yours in that answer.
+
 What the assistant itself wrote is not hidden from it.
+
+When it imports a flow or saves a request that you already have, and yours has a hidden
+credential in it, you are asked first even though nothing would change. Otherwise the answer
+would tell the assistant whether it guessed the credential. For the same reason, only checking
+such an import gives the status `exists`.
 
 ## Permissions and the server
 

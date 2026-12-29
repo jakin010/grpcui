@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -165,28 +166,61 @@ type flowCall struct {
 	flows.Call
 	passkeyFlow string                  // that it belongs to, if any
 	result      map[string]flows.Source // more to put in the request, by path
+	step        int                     // index, or -1 without steps
 }
 
 // calls returns the RPCs that the flow can call, in order.
 func (f *flowDef) calls() (calls []flowCall) {
-	add := func(p *flows.PasskeyFlow) {
-		calls = append(calls, flowCall{p.Begin, p.Name, nil}, flowCall{p.Finish, p.Name, p.Result})
+	add := func(p *flows.PasskeyFlow, step int) {
+		calls = append(calls, flowCall{p.Begin, p.Name, nil, step}, flowCall{p.Finish, p.Name, p.Result, step})
 	}
 	if f.passkey != nil {
-		add(f.passkey)
+		add(f.passkey, -1)
 		return calls
 	}
 	for i := range f.rpc.Steps {
 		switch st := &f.rpc.Steps[i]; st.Type {
 		case "rpc":
-			calls = append(calls, flowCall{st.Call, "", nil})
+			calls = append(calls, flowCall{st.Call, "", nil, i})
 		case "passkey":
 			if p := st.PasskeyFlow(f.passkeys); p != nil {
-				add(p)
+				add(p, i)
 			}
 		}
 	}
 	return calls
+}
+
+// settled returns, for each step, the variables that earlier steps have
+// certainly set by then. After a step with branches or one that may fail,
+// nothing is certain, nor is a value that is in a oneof.
+func (f *flowDef) settled(p *preparer) []map[string]bool {
+	if f.rpc == nil {
+		return nil
+	}
+	out := make([]map[string]bool, len(f.rpc.Steps))
+	now, certain := map[string]bool{}, true
+	for i := range f.rpc.Steps {
+		st := &f.rpc.Steps[i]
+		out[i] = maps.Clone(now)
+		if certain = certain && len(st.Branches) == 0 && st.OnError != "continue"; !certain {
+			continue
+		}
+		if st.Type == "input" {
+			now[st.Var] = true
+		}
+		method := st.FullName()
+		if pf := st.PasskeyFlow(f.passkeys); st.Type == "passkey" && pf != nil {
+			method = pf.Finish.FullName()
+		}
+		md, _ := p.findMethod(method)
+		for _, ex := range st.Extract {
+			if st.Type == "input" || ex.From == "header" || ex.From == "trailer" || md != nil && !inOneof(md.GetOutputType(), ex.Path) {
+				now[ex.Var] = true
+			}
+		}
+	}
+	return out
 }
 
 // needsBrowser returns the name of a passkey flow that only a browser can
@@ -250,8 +284,10 @@ type flowView struct {
 	// that the flow adds to later calls.
 	Uses []string `json:"uses"`
 	// Variables are those of the assistant's environment that it uses.
-	Variables  []variableView `json:"variables"`
-	Definition string         `json:"definition"`
+	Variables []variableView `json:"variables"`
+	// Passes says that later calls can send what earlier answers have.
+	Passes     bool   `json:"passes"`
+	Definition string `json:"definition"`
 }
 
 type flowCallView struct {
@@ -296,6 +332,8 @@ func (t *tools) prepareFlow(client string, def *flowDef, s *snapshot, keeps bool
 	find := s.finder()
 	vars, ownVars := find.vars, find.own
 	setByFlow := map[string]bool{} // variables of steps and generated ones
+	extracted := map[string]bool{}
+	settled := def.settled(t.prepare)
 	generated := map[string]bool{}
 	savedHeader := map[string]bool{} // headers that it saves for later runs
 	uses := []string{"flow:" + def.hash()}
@@ -304,6 +342,7 @@ func (t *tools) prepareFlow(client string, def *flowDef, s *snapshot, keeps bool
 	// would ask again because of what the first one saved.
 	mentions := func(text string) {
 		for _, n := range reqvars.Names(text) {
+			f.view.Passes = f.view.Passes || extracted[n]
 			v, ok := ownVars[n]
 			if !ok || generated[n] || slices.Contains(f.view.Variables, v) {
 				continue
@@ -322,7 +361,7 @@ func (t *tools) prepareFlow(client string, def *flowDef, s *snapshot, keeps bool
 				setByFlow[st.Var] = true
 			}
 			for _, ex := range st.Extract {
-				setByFlow[ex.Var] = true
+				setByFlow[ex.Var], extracted[ex.Var] = true, true
 			}
 		}
 		// these are set before the first step, so they always win
@@ -331,6 +370,7 @@ func (t *tools) prepareFlow(client string, def *flowDef, s *snapshot, keeps bool
 			for _, n := range vars.Text(g.Value).Secrets {
 				f.view.Uses = append(f.view.Uses, find.secret(n, "body:{{"+g.Var+"}}")...)
 			}
+			find.generated[g.Var] = find.names(g.Value)
 			f.view.saves(g.Var, g.SaveTo)
 			delete(vars, g.Var)
 			delete(find.carries, g.Var)
@@ -348,12 +388,14 @@ func (t *tools) prepareFlow(client string, def *flowDef, s *snapshot, keeps bool
 		}
 		for i := range def.rpc.Steps {
 			st := &def.rpc.Steps[i]
+			find.settled = settled[i]
 			for _, ex := range st.Extract {
 				f.view.saves(ex.Var, ex.SaveTo)
 				key := reqvars.HeaderKey(ex.Header)
 				if key == "" {
 					continue
 				}
+				f.view.Passes = f.view.Passes || i < len(def.rpc.Steps)-1
 				f.view.Uses = append(f.view.Uses, "header:"+key)
 				if keeps && ex.SaveTo != "" && ex.SaveTo != "flow" {
 					savedHeader[key] = true
@@ -396,6 +438,10 @@ func (t *tools) prepareFlow(client string, def *flowDef, s *snapshot, keeps bool
 		v := flowCallView{Method: c.FullName(), PasskeyFlow: c.passkeyFlow, Uses: []string{}}
 		md, err := t.prepare.findMethod(v.Method)
 		v.Missing = err != nil
+		find.settled = nil
+		if c.step >= 0 {
+			find.settled = settled[c.step]
+		}
 		mentions(plainText(c.Data()))
 		v.Uses = append(v.Uses, find.names(objectKeys(c.Data())...)...)
 		res, _ := vars.JSON(c.Data())
@@ -903,16 +949,15 @@ func (r *flowRun) SetVariable(ctx context.Context, v flows.Variable) error {
 	// what the user didn't let the assistant see must not be shown by a later
 	// call that uses the variable either
 	label, hidden := "{{"+v.Name+"}}", v.FromResponse && !r.g.showValues
-	if hidden {
+	if v.Secret = v.Secret || hidden; v.Secret && v.FromResponse && !v.Own && !v.Mixed {
+		r.t.redact.addResponse(v.Value, label)
+	} else if v.Secret {
 		r.t.redact.addAnswer(v.Value, label)
 	}
-	if v.Secret {
-		r.t.redact.addSecret(v.Value, label)
-	}
-	v.Secret = v.Secret || hidden
 	if v.SaveTo != "flow" && r.f.keeps {
-		// also if it is a secret that the server sent back
-		secret := v.Secret || r.t.redact.library.String(v.Value) != v.Value
+		// Also if it is a secret that the server sent back. The assistant must
+		// not learn that of its own text.
+		secret := v.Secret || v.Mixed || !v.Own && r.t.redact.library.String(v.Value) != v.Value
 		if err := r.t.library.SetAssistantVariable(ctx, r.f.environmentID, v.Name, v.Value, secret); err != nil {
 			return r.hostError(err)
 		}
@@ -1102,7 +1147,7 @@ func (r *flowRun) reply() *flowReplyView {
 	} else {
 		v.Status, v.FailedSteps = r.end.Kind, r.end.FailedSteps
 		v.Outcome = red.String(r.end.Label)
-		if values {
+		if values && !r.end.OwnDetail {
 			v.Detail = cut(red.String(r.end.Detail), 4000)
 		}
 		if r.end.Err != nil {
@@ -1163,8 +1208,11 @@ func (r *flowRun) reply() *flowReplyView {
 
 	for _, x := range r.vars {
 		o := flowVariableView{Name: x.Name}
-		if o.Hidden = x.Secret || x.FromResponse && !values; !o.Hidden {
-			s := cut(red.String(x.Value), 500)
+		if o.Hidden = x.Secret || x.Mixed || x.FromResponse && !values; !o.Hidden {
+			s := cut(x.Value, 500)
+			if !x.Own {
+				s = cut(red.String(x.Value), 500)
+			}
 			o.Value = &s
 		}
 		if x.SaveTo != "flow" && r.f.keeps {
@@ -1177,7 +1225,7 @@ func (r *flowRun) reply() *flowReplyView {
 
 func (r *flowRun) questionView(q *flows.Question) *questionView {
 	red := r.t.redact
-	out := &questionView{Step: q.Step, StepID: q.StepID, Variable: q.Var, Secret: q.Secret, Answer: "value", Label: red.String(q.Label)}
+	out := &questionView{Step: q.Step, StepID: q.StepID, Variable: q.Var, Secret: q.Secret, Answer: "value", Label: red.String(q.SharedLabel)}
 	if !r.g.showValues && q.SafeLabel != "" {
 		out.Label = red.String(q.SafeLabel)
 	}
@@ -1192,7 +1240,11 @@ func (r *flowRun) questionView(q *flows.Question) *questionView {
 			break
 		}
 		x := optionView{Option: i + 1}
-		if r.g.showValues && !q.SecretOptions {
+		switch {
+		case !r.g.showValues || q.SecretOptions || q.MixedOptions:
+		case q.OwnOptions:
+			x.Label, x.Value = cut(o.Label, 500), cut(o.Value, 500)
+		default:
 			x.Label, x.Value = cut(red.String(o.Label), 500), cut(red.String(o.Value), 500)
 		}
 		out.Options = append(out.Options, x)

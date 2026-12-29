@@ -219,7 +219,12 @@ type Question struct {
 	// SafeLabel is Label without the values of variables that came from
 	// responses or the environment, or are secret.
 	SafeLabel string
-	Options   []Option
+	// SharedLabel is Label without the values of variables of the assistant.
+	SharedLabel string
+	Options     []Option
+	// OwnOptions says that the list is a variable of the assistant, and
+	// MixedOptions that one is only a part of it.
+	OwnOptions, MixedOptions bool
 	// SecretOptions says that the list came from a secret variable.
 	SecretOptions bool
 	Passkeys      []Passkey
@@ -247,6 +252,8 @@ type Variable struct {
 	// FromResponse says that a server sent it.
 	FromResponse bool
 	SaveTo       string // "flow", "env" or "global"
+	// Own is text of the assistant, and Mixed is made from some and more.
+	Own, Mixed bool
 }
 
 // Host is what a run needs from grpcui.
@@ -316,6 +323,8 @@ const (
 
 // End is how a run ended.
 type End struct {
+	// OwnDetail says that Detail has text of the assistant.
+	OwnDetail   bool
 	Kind        string
 	Err         *Error // of EndFail and EndStopped
 	Label       string // of EndOutcome
@@ -346,6 +355,7 @@ type result struct {
 	details           []json.RawMessage
 	input             string
 	secret            bool // message and input came from a secret variable
+	own, mixed        bool // the same for Variable.Own and Mixed
 	stopped           bool
 	method            *desc.MethodDescriptor // that message is a response of
 	begin             bool                   // message is the begin response
@@ -389,7 +399,7 @@ func (r *runner) sub(part string) {
 func (r *runner) runVars() reqvars.Vars {
 	out := reqvars.Vars{}
 	for name, v := range r.vars {
-		out[name] = reqvars.Var{Value: v.Value, Secret: v.Secret}
+		out[name] = reqvars.Var{Value: v.Value, Secret: v.Secret, Own: v.Own || v.Mixed}
 	}
 	return out
 }
@@ -415,10 +425,15 @@ func (r *runner) safeVars(vars reqvars.Vars) reqvars.Vars {
 	out := reqvars.Vars{}
 	for name, v := range vars {
 		own, ok := r.vars[name]
-		v.Secret = v.Secret || !ok || own.FromResponse
+		v.Secret = v.Secret || !ok || own.FromResponse || v.Own
 		out[name] = v
 	}
 	return out
+}
+
+// usesOwn reports whether one of the variables is the assistant's.
+func usesOwn(vars reqvars.Vars, used []string) bool {
+	return slices.ContainsFunc(used, func(n string) bool { return vars[n].Own })
 }
 
 func (r *runner) call(ctx context.Context, c Call, data json.RawMessage, passkeyFlow string) result {
@@ -476,7 +491,7 @@ func (r *runner) generate(ctx context.Context, list []Generate) *Error {
 		}
 		// one made from a variable of the environment is as hidden as that
 		fromEnv := len(r.safeVars(vars).Text(g.Value).Secrets) > 0
-		if err := r.save(ctx, Variable{Name: g.Var, Value: t.Sent, SaveTo: g.SaveTo, Secret: len(t.Secrets) > 0, FromResponse: fromEnv}); err != nil {
+		if err := r.save(ctx, Variable{Name: g.Var, Value: t.Sent, SaveTo: g.SaveTo, Secret: len(t.Secrets) > 0, FromResponse: fromEnv, Mixed: usesOwn(vars, t.Used)}); err != nil {
 			e := hostError(err)
 			return &e
 		}
@@ -566,7 +581,7 @@ func (r *runner) runStep(ctx context.Context, f *Flow, at int) (next int, end *E
 	}
 	if st.Type == "input" && res.err == nil {
 		if err := r.save(ctx, Variable{Name: st.Var, Value: res.input, Secret: st.Secret || res.secret, SaveTo: st.SaveTo,
-			FromResponse: st.Choices != nil}); err != nil {
+			FromResponse: st.Choices != nil, Own: res.own, Mixed: res.mixed}); err != nil {
 			e := hostError(err)
 			e.Text, e.Safe = "Couldn't save {{"+st.Var+"}}: "+e.Text, "Couldn't save {{"+st.Var+"}}: "+e.Safe
 			res.err = &e
@@ -601,7 +616,7 @@ func (r *runner) runStep(ctx context.Context, f *Flow, at int) (next int, end *E
 			if saveTo == "" {
 				saveTo = "flow" // the header too
 			}
-			v := Variable{Name: ex.Var, Value: text(val), SaveTo: saveTo, FromResponse: true,
+			v := Variable{Name: ex.Var, Value: text(val), SaveTo: saveTo, FromResponse: true, Own: res.own, Mixed: res.mixed,
 				Secret: st.Secret || res.secret || sensitivePath(ex) || reqvars.Sensitive(ex.Header)}
 			err := r.save(ctx, v)
 			if err == nil && ex.Header != "" {
@@ -644,7 +659,7 @@ func (r *runner) runStep(ctx context.Context, f *Flow, at int) (next int, end *E
 			// a part of a secret wouldn't be recognised as one
 			if t.DetailPath != "" && res.message != nil && !res.secret {
 				if d := get(res.message, t.DetailPath); d != nil {
-					end.Detail = text(d)
+					end.Detail, end.OwnDetail = text(d), res.own || res.mixed
 				}
 			}
 		case t.End == "success":
@@ -744,16 +759,27 @@ func (r *runner) ask(ctx context.Context, st *Step) result {
 		return fail(hostError(err))
 	}
 	q := Question{Step: r.step.Number, StepID: st.ID, Var: st.Var, Secret: st.Secret, Label: "Value for {{" + st.Var + "}}"}
-	q.SafeLabel = q.Label
+	q.SafeLabel, q.SharedLabel = q.Label, q.Label
 	if st.Label != "" {
 		q.Label = vars.Text(st.Label).Shown
 		q.SafeLabel = r.safeVars(vars).Text(st.Label).Shown
+		shared := reqvars.Vars{}
+		for n, v := range vars {
+			v.Secret = v.Secret || v.Own
+			shared[n] = v
+		}
+		q.SharedLabel = shared.Text(st.Label).Shown
 	}
 	var items []json.RawMessage
 	if c := st.Choices; c != nil {
 		var e *Error
-		if items, q.SecretOptions, e = choices(c, vars); e != nil {
+		var used []string
+		if items, used, q.SecretOptions, e = choices(c, vars); e != nil {
 			return fail(*e)
+		}
+		if usesOwn(vars, used) {
+			q.OwnOptions = len(used) == 1 && isVariable(c.From)
+			q.MixedOptions = !q.OwnOptions
 		}
 		if len(items) == 0 {
 			return fail(plain("There is nothing to choose from: the list is empty."))
@@ -781,7 +807,7 @@ func (r *runner) ask(ctx context.Context, st *Step) result {
 		return result{stopped: true}
 	}
 	if items == nil {
-		return result{input: ans.Text, message: encode(map[string]string{"value": ans.Text})}
+		return result{input: ans.Text, message: encode(map[string]string{"value": ans.Text}), own: true}
 	}
 	if ans.Option < 0 || ans.Option >= len(items) {
 		return fail(plain("There is no option %d.", ans.Option+1))
@@ -791,7 +817,7 @@ func (r *runner) ask(ctx context.Context, st *Step) result {
 	if st.Choices.ValuePath != "" {
 		v = get(it, st.Choices.ValuePath)
 	}
-	res := result{message: it, secret: q.SecretOptions}
+	res := result{message: it, secret: q.SecretOptions, own: q.OwnOptions, mixed: q.MixedOptions}
 	if v != nil {
 		res.input = text(v)
 	}
@@ -801,12 +827,18 @@ func (r *runner) ask(ctx context.Context, st *Step) result {
 	return res
 }
 
-func choices(c *Choices, vars reqvars.Vars) (items []json.RawMessage, secret bool, _ *Error) {
+// isVariable reports whether from is just one variable.
+func isVariable(from string) bool {
+	from = strings.TrimSpace(from)
+	return !strings.Contains(from, "{{") || strings.HasPrefix(from, "{{") && strings.Index(from, "}}") == len(from)-2
+}
+
+func choices(c *Choices, vars reqvars.Vars) (items []json.RawMessage, used []string, secret bool, _ *Error) {
 	from := c.From
 	if !strings.Contains(from, "{{") {
 		from = "{{" + strings.TrimSpace(from) + "}}"
 	}
-	bad := func(e Error) ([]json.RawMessage, bool, *Error) { return nil, false, &e }
+	bad := func(e Error) ([]json.RawMessage, []string, bool, *Error) { return nil, nil, false, &e }
 	res, err := vars.JSON(quote(from))
 	if len(res.Missing) > 0 {
 		return bad(plain("The list comes from %s, which isn't defined. Save it in an earlier step.", names(res.Missing)))
@@ -818,7 +850,7 @@ func choices(c *Choices, vars reqvars.Vars) (items []json.RawMessage, secret boo
 	if s, ok := asString(list); ok {
 		if list = json.RawMessage(s); !json.Valid(list) {
 			e := plain("The list to choose from isn't JSON.")
-			if len(res.Secrets) == 0 {
+			if len(res.Secrets) == 0 && !usesOwn(vars, res.Used) {
 				e.Text = "The list to choose from isn't JSON: " + s // the host cuts it, after hiding secrets
 			}
 			return bad(e)
@@ -830,5 +862,5 @@ func choices(c *Choices, vars reqvars.Vars) (items []json.RawMessage, secret boo
 	if !isList(list) {
 		return bad(plain("The value to choose from isn't a list."))
 	}
-	return elements(list), len(res.Secrets) > 0, nil
+	return elements(list), res.Used, len(res.Secrets) > 0, nil
 }
